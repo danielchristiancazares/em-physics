@@ -6,7 +6,6 @@ use super::sources::WireSegment3D;
 type TimeFn = Box<dyn Fn(Scalar) -> Scalar + Send + Sync + 'static>;
 
 /// Thin current element (wire segment) carrying a real time-varying current i(t).
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimeLineCurrent {
     /// Wire geometry.
     pub segment: WireSegment3D,

@@ -1,103 +1,129 @@
 # em-physics
 
-`em-physics` is a research-grade Rust library under active development for modeling electromagnetism and circuit behavior. The crate aims to provide reusable building blocks—components, material models, field solvers, and simulation utilities—so researchers and engineers can assemble complex experiments without reinventing core EM calculations.
+Solve linear circuits and calculate electromagnetic fields in Rust. Use a
+`Network` for series or parallel impedances, `MnaBuilder` for individual node
+voltages and source currents, or `MnaTransientEngine` for waveforms.
 
-## Project status
+```sh
+cargo add em-physics
+```
 
-The project is in the scaffolding phase. The initial focus is on establishing a robust architecture, shared numerical foundations, and high-quality documentation. Expect rapid iteration and API evolution before any stable release.
+## Find the impedance at resonance
 
-## Quick start
+At angular frequency ω = 1/√(LC), the reactances of a series inductor and
+capacitor cancel. The input impedance equals the resistance.
 
-Build and run a simple series RLC AC sweep example:
+```rust
+use em_physics::prelude::*;
+
+let mut circuit = Network::new("filter", ConnectionKind::Series);
+let (l, c) = (1e-6_f64, 1e-9_f64);
+circuit.add_component(Resistor::new("R1", 50.0));
+circuit.add_component(Inductor::new("L1", l));
+circuit.add_component(Capacitor::new("C1", c));
+
+let z = circuit.impedance(1.0 / (l * c).sqrt());
+assert!((z.re - 50.0).abs() < 1e-12);
+assert!(z.im.abs() < 1e-12);
+```
+
+## Solve an AC voltage divider
+
+This example applies 3 V across two resistors. The parser assigns node
+indices in order of first appearance, so `input` is 0 and `out` is 1.
+
+```rust
+use em_physics::prelude::*;
+
+fn main() -> Result<(), String> {
+    let circuit = SpiceCircuit::parse(
+        "V1 input 0 AC 3\nR1 input out 1k\nR2 out 0 2k"
+    )?;
+    let mut mna = MnaBuilder::new(circuit.node_count());
+    circuit.stamp_ac(AcContext { omega: angular_frequency(1000.0) }, &mut mna);
+    let solution = mna.solve().ok_or("circuit has no unique solution")?;
+    let (voltages, _) = mna.split_solution(solution);
+    assert!((voltages[1].re - 2.0).abs() < 1e-12);
+    Ok(())
+}
+```
+
+## Simulate a capacitor discharge
+
+A 1 μF capacitor discharging through 1 kΩ retains about 36.8% of its
+initial voltage after 1 ms.
+
+```rust
+use em_physics::prelude::*;
+use std::time::Duration;
+
+fn main() -> Result<(), SimulationError> {
+    let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Trapezoidal);
+    engine.add_resistor(Some(0), None, 1000.0);
+    engine.add_capacitor(Some(0), None, 1e-6, 1.0);
+    engine.run(&SimulationConfig::time(
+        "discharge", Duration::from_millis(1), Duration::from_micros(10),
+    ))?;
+    let waveform = engine.waveform();
+    assert_eq!(waveform.len(), 101);
+    assert!((waveform.node_voltages[100][0] - (-1.0_f64).exp()).abs() < 1e-5);
+    Ok(())
+}
+```
+
+## Conventions and limits
+
+- Use SI units. Functions that accept `omega` take radians per second.
+  Touchstone and vector fitting use hertz. AC quantities use complex phasors.
+- In Rust, `Some(0)` is the first node and `None` is ground. Allocate enough
+  nodes before stamping. A positive current source injects current into its
+  first node. The SPICE importer converts the opposite SPICE convention.
+- The nodal builders approximate zero ohms and DC inductors with 10¹² S.
+  Merge nodes for an ideal wire. Check `report.success` before using an AC
+  sweep point. Failed solves have zero placeholders.
+- Each transient run starts at the supplied capacitor voltages and inductor
+  currents. These constraints must give a unique initial solution. The solver
+  uses fixed steps through the last sample at or before the duration.
+  BDF2 starts with backward Euler.
+- SPICE input accepts linear R, L, C, V and I cards, optional `.end`, and
+  AC phases in degrees. Omit title lines and simulator directives. AC stamping
+  uses only the AC part of each source.
+- Touchstone input accepts one full S matrix per line in RI, MA or DB format
+  with a common real reference impedance. Frequency lookup uses the nearest
+  sample. The parser does not support continuation lines or Touchstone 2 blocks.
+
+## Features
+
+| Feature | Effect |
+| --- | --- |
+| `std` | Enabled by default. The crate requires the Rust standard library in every configuration. |
+| `serde` | Serialize and deserialize data types including components, transmission lines, materials and wire segments. Current functions are runtime callbacks. |
+| `sparse` | Build sparse matrices and use BiCGSTAB or GMRES. The default LU solver converts the matrix to dense storage. |
+
+The `fields` module includes point charges, wire currents, retarded potentials
+and electrostatic boundary elements. The `circuits` module also provides
+transmission lines, multiport conversions, passivity checks and vector fitting.
+Results depend on matrix conditioning, geometry and discretization.
+
+## Run from the repository
 
 ```sh
 cargo run --example rlc_sweep
-```
-
-Launch the interactive Bevy visualization tying circuit gating to field probes:
-
-```sh
 cargo run --example bevy_circuit
+cargo test --all-features
+cargo bench --bench network_impedance
 ```
 
-Programmatic usage (sketch):
+The Bevy example needs a graphical display. Cargo also compiles Bevy as a
+development dependency when running tests.
 
-```rust,no_run
-use em_physics::circuits::network::{ConnectionKind, Network};
-use em_physics::circuits::component::{Resistor, Inductor, Capacitor};
-use em_physics::circuits::analysis::sweep_network_impedance;
-use em_physics::constants::angular_frequency;
+## License
 
-let mut net = Network::new("series_rlc", ConnectionKind::Series);
-net.add_component(Resistor::new("R1", 50.0));
-net.add_component(Inductor::new("L1", 1e-6));
-net.add_component(Capacitor::new("C1", 1e-9));
+Choose MIT or Apache 2.0.
 
-let omegas = [1.0e6, 10.0e6, 100.0e6].into_iter().map(angular_frequency);
-let data = sweep_network_impedance(&net, omegas);
-```
+## References
 
-## Roadmap (high level)
-
-- Fundamental constants, units, and numerical traits for strongly typed EM quantities.
-- Models for electric and magnetic fields, including high-frequency behavior.
-- Circuit primitives compatible with multi-domain simulations (lumped, distributed, transmission-line).
-- Material models capturing permittivity, permeability, conductivity, and dispersion.
-- Deterministic and stochastic solvers with rigorous validation against reference data.
-- Integration tooling for benchmarks, reproducible experiments, and visualization pipelines.
-
-## Implementation status
-
-### Fully functional (with tests)
-- **Two-port networks**: ABCD-based representation with Z/Y/S parameter conversions and cascading
-- **Transmission lines**: RLGC parameterization producing ABCD matrices vs. frequency
-- **Nodal analysis**: Dense stamping builders supporting:
-  - NodalBuilder: DC/AC stamping of R, L, C, current sources
-  - MnaBuilder: Modified nodal analysis with voltage sources and controlled sources (VCCS, CCCS, VCVS, CCVS)
-- **Circuit components**: Resistor, Inductor, Capacitor, VoltageSource with Component trait
-- **Network composition**: Series and parallel aggregation via Network type
-- **Frequency sweeps**: Linear/log angular-frequency generators, magnitude/phase/dB helpers
-- **AC sweep driver**: Stamp-per-frequency closure over MNA returning node voltages and source currents
-- **Field sources**: Biot-Savart calculations for line currents, vector potential, quasi-static E-field
-- **Interactive rendering**: `bevy_circuit` example with keyboard-controlled gates, live current solver, and field readouts
-- **Material models**: Basic MaterialProperties and Drude dispersion model
-
-### Scaffolding (trait definitions, minimal implementation)
-- **Simulation orchestration**: SimulationConfig and SimulationEngine trait defined but no concrete engines implemented
-- **Field representations**: ElectricField and MagneticField descriptors exist with limited physics functionality
-
-## Numerical accuracy
-
-### Floating-point precision
-All calculations use IEEE 754 double precision (f64), providing ~15-17 decimal digits of precision. This is suitable for engineering and research applications but not arbitrary-precision symbolic computation.
-
-### Physical constants precision
-
-Constants follow CODATA 2022 recommended values from NIST:
-
-| Constant | Code value | Significant figures | Status | Relative accuracy |
-|----------|-----------|---------------------|---------|-------------------|
-| Speed of light *c* | 299,792,458 m/s | exact | SI definition (2019) | exact |
-| Elementary charge *e* | 1.602176634×10⁻¹⁹ C | exact | SI definition (2019) | exact |
-| Boltzmann constant *k_B* | 1.380649×10⁻²³ J/K | exact | SI definition (2019) | exact |
-| Vacuum permittivity ε₀ | 8.8541878188×10⁻¹² F/m | 12 digits | measured (CODATA 2022) | 1.6×10⁻¹⁰ |
-| Vacuum permeability μ₀ | 1.25663706127×10⁻⁶ H/m | 12 digits | measured (CODATA 2022) | 1.6×10⁻¹⁰ |
-| Impedance of vacuum Z₀ | 376.730313412 Ω | derived | from √(μ₀/ε₀) | ~10⁻¹⁰ |
-
-**Reference**: NIST CODATA 2022 values at <https://physics.nist.gov/cuu/Constants/>
-
-### Numerical methods accuracy
-- **Biot-Savart integration**: Midpoint quadrature with adaptive sampling (20-800 subdivisions). Error scales as 1/N² for smooth integrands. Typical relative error ~10⁻⁶ to 10⁻⁹ for well-behaved geometries.
-- **Nodal analysis**: Direct LU solver. Accuracy limited by matrix conditioning (condition number). Well-conditioned circuits achieve relative error ~10⁻¹² to 10⁻¹⁴.
-- **Transmission line ABCD**: Closed-form hyperbolic functions (cosh, sinh). Error dominated by f64 precision (~10⁻¹⁵).
-
-## Scientific references
-
-### Physical constants
-Physical constants follow CODATA 2022 recommended values published by NIST:
-- Tiesinga, E., Mohr, P. J., Newell, D. B., & Taylor, B. N. (2021). *CODATA Recommended Values of the Fundamental Physical Constants: 2018*. Reviews of Modern Physics, 93(2), 025010.
-- Updated to CODATA 2022 revision available at: <https://physics.nist.gov/cuu/Constants/>
-- Values reflect the 2019 SI redefinition where certain constants (speed of light, elementary charge, Boltzmann constant) are exact by definition
+Physical constants follow [NIST CODATA 2022](https://physics.nist.gov/cuu/Constants/).
 
 ### Circuit analysis
 - Two-port network ABCD parameters and conversions: Pozar, D. M. (2011). *Microwave Engineering* (4th ed.). Wiley. Chapter 4.

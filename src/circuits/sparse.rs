@@ -62,13 +62,13 @@ impl SparseMnaBuilder {
 
     /// Returns the current system dimensions: (node_count, extra_variable_count).
     #[must_use]
-    pub fn dimensions(&self) -> (usize, usize) {
+    pub const fn dimensions(&self) -> (usize, usize) {
         (self.n, self.m)
     }
 
     /// Returns the number of equations (nodes + extra variables).
     #[must_use]
-    pub fn equation_count(&self) -> usize {
+    pub const fn equation_count(&self) -> usize {
         self.n + self.m
     }
 
@@ -79,12 +79,12 @@ impl SparseMnaBuilder {
     }
 
     /// Converts a Node (optional index) to an actual row/column index.
-    fn node_index(n: Node) -> Option<usize> {
+    const fn node_index(n: Node) -> Option<usize> {
         n
     }
 
     /// Returns the row/column index for the k-th extra variable.
-    fn k_idx(&self, k: usize) -> usize {
+    const fn k_idx(&self, k: usize) -> usize {
         self.n + k
     }
 
@@ -116,10 +116,8 @@ impl SparseMnaBuilder {
     /// The conductance g = 1/r is added to the admittance matrix using
     /// the standard two-port stamp pattern.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        if r == 0.0 {
-            return; // Avoid infinite conductance; future: model as constraint
-        }
-        let g = Complex::new(1.0 / r, 0.0);
+        // Use the same finite short approximation as a DC inductor.
+        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
         self.stamp_admittance(a, b, g);
     }
 
@@ -175,7 +173,7 @@ impl SparseMnaBuilder {
         }
     }
 
-    /// Stamps an independent current source injecting current `i` from node `pos` to node `neg`.
+    /// Stamps an independent current source injecting `i` into `pos` and withdrawing it from `neg`.
     ///
     /// Current flows into the network at `pos` and out at `neg`.
     /// This modifies the RHS vector only.
@@ -362,8 +360,11 @@ impl SparseMnaBuilder {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```rust
+    /// use em_physics::circuits::sparse::SparseMnaBuilder;
+    /// use num_complex::Complex;
     /// let mut mna = SparseMnaBuilder::new(2, 10);
+    /// mna.stamp_resistor(Some(1), None, 500.0);
     /// mna.stamp_resistor(Some(0), Some(1), 1000.0);
     /// mna.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
     /// let solution = mna.solve().expect("solve failed");
@@ -392,7 +393,13 @@ impl SparseMnaBuilder {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```rust
+    /// use em_physics::circuits::sparse::SparseMnaBuilder;
+    /// use num_complex::Complex;
+    /// let mut mna = SparseMnaBuilder::new(2, 10);
+    /// mna.stamp_resistor(Some(1), None, 500.0);
+    /// mna.stamp_resistor(Some(0), None, 1000.0);
+    /// mna.stamp_current_source(Some(0), None, Complex::new(1.0,0.0));
     /// let (solution, report) = mna.solve_with_report();
     /// if !report.success {
     ///     eprintln!("Solve failed: {:?}", report.notes);
@@ -446,13 +453,13 @@ impl SparseMnaBuilder {
                     ));
                 }
 
-                if let Some(cond) = report.cond_estimate {
-                    if cond > 1e12 {
-                        report.notes.push(format!(
-                            "Warning: ill-conditioned matrix (cond ≈ {:.2e})",
-                            cond
-                        ));
-                    }
+                if let Some(cond) = report.cond_estimate
+                    && cond > 1e12
+                {
+                    report.notes.push(format!(
+                        "Warning: ill-conditioned matrix (cond ≈ {:.2e})",
+                        cond
+                    ));
                 }
 
                 (Some(solution), report)

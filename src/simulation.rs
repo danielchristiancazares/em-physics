@@ -72,7 +72,6 @@ pub enum SimulationError {
 }
 
 use nalgebra::DVector;
-use num_complex::Complex;
 
 use crate::circuits::stamp::{MnaBuilder, Node};
 
@@ -90,6 +89,7 @@ pub enum TimeIntegrator {
 /// Captured waveforms from a transient simulation (node voltages and source currents).
 #[derive(Debug, Clone, Default)]
 pub struct TransientWaveform {
+    /// Sample times in seconds, starting at zero.
     pub times: Vec<Scalar>,
     /// Node voltages per sample (real scalars). Each entry has length = `node_count`.
     pub node_voltages: Vec<DVector<Scalar>>,
@@ -100,13 +100,13 @@ pub struct TransientWaveform {
 impl TransientWaveform {
     /// Total captured samples.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.times.len()
     }
 
     /// True if no samples recorded.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.times.is_empty()
     }
 }
@@ -219,7 +219,7 @@ impl MnaTransientEngine {
         });
     }
 
-    /// Adds a time-varying current source i(t) from pos to neg.
+    /// Adds a time-varying current source i(t) injected into pos and withdrawn from neg.
     pub fn add_current_source<F>(&mut self, pos: Node, neg: Node, value_fn: F)
     where
         F: Fn(Scalar) -> Scalar + Send + Sync + 'static,
@@ -245,7 +245,7 @@ impl MnaTransientEngine {
 
     /// Returns a reference to the captured waveform (populated after `run`).
     #[must_use]
-    pub fn waveform(&self) -> &TransientWaveform {
+    pub const fn waveform(&self) -> &TransientWaveform {
         &self.waveform
     }
 
@@ -255,177 +255,75 @@ impl MnaTransientEngine {
         self.waveform
     }
 
-    fn stamp_passive_elements(&self, mna: &mut MnaBuilder, dt: Scalar) {
-        // Linear resistors
+    fn system_at(&self, time: Scalar) -> MnaBuilder {
+        let mut mna = MnaBuilder::new(self.node_count);
         for r in &self.resistors {
             mna.stamp_resistor(r.a, r.b, r.resistance);
         }
-        // Cap/Ind are stamped in method-specific pass; this function only handles resistors.
-        let _ = dt; // silence unused if optimized away
-    }
-
-    fn stamp_dynamic_elements(&self, mna: &mut MnaBuilder, dt: Scalar, time: Scalar) {
-        // time-dependent sources
         for s in &self.current_sources {
-            let val = (s.value_fn)(time);
-            mna.stamp_current_source(s.pos, s.neg, Complex::new(val, 0.0));
+            mna.stamp_current_source(s.pos, s.neg, (s.value_fn)(time).into());
         }
-        for v in &self.voltage_sources {
-            let val = (v.value_fn)(time);
-            let _k = mna.stamp_voltage_source(v.pos, v.neg, Complex::new(val, 0.0));
-            let _ = _k; // ensure consistent order; not used here directly
+        for s in &self.voltage_sources {
+            mna.stamp_voltage_source(s.pos, s.neg, (s.value_fn)(time).into());
         }
+        mna
+    }
+}
+
+// Branch current from a to b is G * (Va - Vb) + history.
+// MNA puts injected current on the right hand side, hence the minus sign.
+struct Companion {
+    conductance: Scalar,
+    history: Scalar,
+}
+
+impl Companion {
+    fn stamp(&self, mna: &mut MnaBuilder, a: Node, b: Node) {
+        mna.stamp_resistor(a, b, self.conductance.recip());
+        mna.stamp_current_source(a, b, (-self.history).into());
     }
 
-    fn stamp_integrator_elements(&self, mna: &mut MnaBuilder, dt: Scalar) {
-        match self.integrator {
-            TimeIntegrator::Trapezoidal => {
-                // Capacitors: G = 2C/dt, I_hist = -G*v_prev - i_prev
-                for c in &self.capacitors {
-                    let g = 2.0 * c.capacitance / dt;
-                    if g > 0.0 {
-                        mna.stamp_resistor(c.a, c.b, 1.0 / g);
-                    }
-                    let i_hist = -g * c.v_prev - c.i_prev;
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(c.a, c.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-                // Inductors: G = dt/(2L), I_hist = i_prev + G*v_prev
-                for l in &self.inductors {
-                    let g = dt / (2.0 * l.inductance);
-                    if g > 0.0 {
-                        mna.stamp_resistor(l.a, l.b, 1.0 / g);
-                    }
-                    let i_hist = l.i_prev + g * l.v_prev;
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(l.a, l.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-            }
-            TimeIntegrator::Bdf1 => {
-                // Capacitors: G = C/dt, I_hist = -G*v_prev
-                for c in &self.capacitors {
-                    let g = c.capacitance / dt;
-                    if g > 0.0 {
-                        mna.stamp_resistor(c.a, c.b, 1.0 / g);
-                    }
-                    let i_hist = -g * c.v_prev;
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(c.a, c.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-                // Inductors: G = dt/L, I_hist = i_prev
-                for l in &self.inductors {
-                    let g = dt / l.inductance;
-                    if g > 0.0 {
-                        mna.stamp_resistor(l.a, l.b, 1.0 / g);
-                    }
-                    let i_hist = l.i_prev;
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(l.a, l.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-            }
-            TimeIntegrator::Bdf2 => {
-                // Capacitors: i_n = (3/2 C/dt) v_n + C/dt*(-2 v_{n-1} + 1/2 v_{n-2})
-                for c in &self.capacitors {
-                    let g = 1.5 * c.capacitance / dt;
-                    if g > 0.0 {
-                        mna.stamp_resistor(c.a, c.b, 1.0 / g);
-                    }
-                    let i_hist = (c.capacitance / dt) * (-2.0 * c.v_prev + 0.5 * c.v_prev2);
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(c.a, c.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-                // Inductors: i_n = (2/3 dt/L) v_n + (4/3) i_{n-1} - (1/3) i_{n-2}
-                for l in &self.inductors {
-                    let g = (2.0 / 3.0) * (dt / l.inductance);
-                    if g > 0.0 {
-                        mna.stamp_resistor(l.a, l.b, 1.0 / g);
-                    }
-                    let i_hist = (4.0 / 3.0) * l.i_prev - (1.0 / 3.0) * l.i_prev2;
-                    if i_hist != 0.0 {
-                        mna.stamp_current_source(l.a, l.b, Complex::new(i_hist, 0.0));
-                    }
-                }
-            }
+    const fn current(&self, voltage: Scalar) -> Scalar {
+        self.conductance.mul_add(voltage, self.history)
+    }
+}
+
+impl CapacitorElem {
+    fn companion(&self, method: TimeIntegrator, dt: Scalar) -> Companion {
+        let g = self.capacitance / dt;
+        match method {
+            TimeIntegrator::Trapezoidal => Companion {
+                conductance: 2.0 * g,
+                history: (-2.0 * g).mul_add(self.v_prev, -self.i_prev),
+            },
+            TimeIntegrator::Bdf1 => Companion {
+                conductance: g,
+                history: -g * self.v_prev,
+            },
+            TimeIntegrator::Bdf2 => Companion {
+                conductance: 1.5 * g,
+                history: g * 0.5f64.mul_add(self.v_prev2, -2.0 * self.v_prev),
+            },
         }
     }
+}
 
-    fn update_histories(&mut self, dt: Scalar, solved_voltages: &DVector<Complex<Scalar>>) {
-        // Helper to read node potential (real) or 0.0 for ground.
-        let mut node_v = |n: Node| -> Scalar {
-            match n {
-                Some(idx) => solved_voltages[idx].re,
-                None => 0.0,
-            }
-        };
-
-        match self.integrator {
-            TimeIntegrator::Trapezoidal => {
-                // Capacitor histories
-                for c in &mut self.capacitors {
-                    let v_now = node_v(c.a) - node_v(c.b);
-                    let g = 2.0 * c.capacitance / dt;
-                    let i_hist = -g * c.v_prev - c.i_prev;
-                    let i_now = g * v_now + i_hist;
-                    c.v_prev2 = c.v_prev;
-                    c.v_prev = v_now;
-                    c.i_prev = i_now;
-                }
-                // Inductor histories
-                for l in &mut self.inductors {
-                    let v_now = node_v(l.a) - node_v(l.b);
-                    let g = dt / (2.0 * l.inductance);
-                    let i_hist = l.i_prev + g * l.v_prev;
-                    let i_now = g * v_now + i_hist;
-                    l.v_prev = v_now;
-                    l.i_prev2 = l.i_prev;
-                    l.i_prev = i_now;
-                }
-            }
-            TimeIntegrator::Bdf1 => {
-                for c in &mut self.capacitors {
-                    let v_now = node_v(c.a) - node_v(c.b);
-                    let g = c.capacitance / dt;
-                    let i_hist = -g * c.v_prev;
-                    let i_now = g * v_now + i_hist;
-                    c.v_prev2 = c.v_prev;
-                    c.v_prev = v_now;
-                    c.i_prev = i_now;
-                }
-                for l in &mut self.inductors {
-                    let v_now = node_v(l.a) - node_v(l.b);
-                    let g = dt / l.inductance;
-                    let i_hist = l.i_prev;
-                    let i_now = g * v_now + i_hist;
-                    l.v_prev = v_now;
-                    l.i_prev2 = l.i_prev;
-                    l.i_prev = i_now;
-                }
-            }
-            TimeIntegrator::Bdf2 => {
-                for c in &mut self.capacitors {
-                    let v_now = node_v(c.a) - node_v(c.b);
-                    let g = 1.5 * c.capacitance / dt;
-                    let i_hist = (c.capacitance / dt) * (-2.0 * c.v_prev + 0.5 * c.v_prev2);
-                    let i_now = g * v_now + i_hist;
-                    c.v_prev2 = c.v_prev;
-                    c.v_prev = v_now;
-                    c.i_prev = i_now;
-                }
-                for l in &mut self.inductors {
-                    let v_now = node_v(l.a) - node_v(l.b);
-                    let g = (2.0 / 3.0) * (dt / l.inductance);
-                    let i_hist = (4.0 / 3.0) * l.i_prev - (1.0 / 3.0) * l.i_prev2;
-                    let i_now = g * v_now + i_hist;
-                    l.v_prev = v_now;
-                    l.i_prev2 = l.i_prev;
-                    l.i_prev = i_now;
-                }
-            }
+impl InductorElem {
+    fn companion(&self, method: TimeIntegrator, dt: Scalar) -> Companion {
+        let g = dt / self.inductance;
+        match method {
+            TimeIntegrator::Trapezoidal => Companion {
+                conductance: 0.5 * g,
+                history: (0.5 * g).mul_add(self.v_prev, self.i_prev),
+            },
+            TimeIntegrator::Bdf1 => Companion {
+                conductance: g,
+                history: self.i_prev,
+            },
+            TimeIntegrator::Bdf2 => Companion {
+                conductance: 2.0 * g / 3.0,
+                history: 4.0f64.mul_add(self.i_prev, -self.i_prev2) / 3.0,
+            },
         }
     }
 }
@@ -443,78 +341,106 @@ impl SimulationEngine for MnaTransientEngine {
         let time_step = config
             .time_step
             .ok_or(SimulationError::MissingParameter("time_step"))?;
-        let total_time = duration.as_secs_f64();
-        let dt = time_step.as_secs_f64();
-        if dt <= 0.0 {
+        if time_step.is_zero()
+            || self
+                .capacitors
+                .iter()
+                .any(|c| !c.capacitance.is_finite() || c.capacitance <= 0.0)
+            || self
+                .inductors
+                .iter()
+                .any(|l| !l.inductance.is_finite() || l.inductance <= 0.0)
+        {
             return Err(SimulationError::InvalidConfig(
-                "time_step must be > 0".into(),
+                "time step, capacitances and inductances must be finite and positive".into(),
             ));
         }
+        let dt = time_step.as_secs_f64();
+        let steps = usize::try_from(duration.as_nanos() / time_step.as_nanos())
+            .map_err(|_| SimulationError::InvalidConfig("too many time steps".into()))?;
+        let mut waveform = TransientWaveform::default();
+        let mut capacitors = self.capacitors.clone();
+        let mut inductors = self.inductors.clone();
 
-        // number of steps including t=0
-        let steps = (total_time / dt).floor() as usize + 1;
-
-        self.waveform.times.clear();
-        self.waveform.node_voltages.clear();
-        self.waveform.source_currents.clear();
-
-        let mut t = 0.0;
-
-        // Reuse LU factorization across steps when topology and dt are constant.
-        // We compute LU once from the first step's system matrix and then only
-        // rebuild the RHS vector on subsequent steps.
-        let mut cached_lu: Option<nalgebra::LU<Complex<Scalar>, nalgebra::Dyn, nalgebra::Dyn>> =
-            None;
-        let mut system_dim: usize = 0;
-
-        for step_idx in 0..steps {
-            let mut mna = MnaBuilder::new(self.node_count);
-
-            // Passive linear elements (time-invariant)
-            self.stamp_passive_elements(&mut mna, dt);
-
-            // Integrator companion models (constant for fixed dt)
-            self.stamp_integrator_elements(&mut mna, dt);
-
-            // Time-varying sources at current time (affects RHS)
-            self.stamp_dynamic_elements(&mut mna, dt, t);
-
-            // Build or reuse LU
-            let (a, b) = mna.system_matrix_and_rhs();
-            if cached_lu.is_none() {
-                // First step: factor once
-                system_dim = a.nrows();
-                let lu = a.lu();
-                cached_lu = Some(lu);
-            } else if a.nrows() != system_dim || a.ncols() != system_dim {
-                return Err(SimulationError::InvalidConfig(
-                    "system matrix dimension changed across steps".into(),
-                ));
-            }
-
-            // Solve using cached LU
-            let x = cached_lu
-                .as_ref()
-                .and_then(|lu| lu.solve(&b))
-                .ok_or_else(|| {
-                    SimulationError::InvalidConfig("linear solve failed in transient step".into())
-                })?;
-
-            let (v_complex, i_sources_complex) = mna.split_solution(x);
-
-            // Capture waveforms (real parts)
-            let v_real = v_complex.map(|c| c.re);
-            let i_real = i_sources_complex.map(|c| c.re);
-            self.waveform.times.push(t);
-            self.waveform.node_voltages.push(v_real.clone());
-            self.waveform.source_currents.push(i_real);
-
-            // Update element histories for next step
-            self.update_histories(dt, &v_complex);
-
-            t += dt;
+        // Enforce initial conditions without advancing time. The extra voltage
+        // sources give the capacitor currents needed for trapezoidal integration.
+        let mut initial = self.system_at(0.0);
+        for c in &capacitors {
+            initial.stamp_voltage_source(c.a, c.b, c.v_prev.into());
         }
-
+        for l in &inductors {
+            initial.stamp_current_source(l.a, l.b, (-l.i_prev).into());
+        }
+        let mut factorization = None;
+        for step in 0..=steps {
+            let time = step as Scalar * dt;
+            // BDF2 needs two distinct samples. Start with backward Euler.
+            let method = match (step, self.integrator) {
+                (1, TimeIntegrator::Bdf2) => TimeIntegrator::Bdf1,
+                (_, method) => method,
+            };
+            let (voltages, currents) = if step == 0 {
+                let x = initial.solve().ok_or_else(|| {
+                    SimulationError::InvalidConfig(
+                        "singular initial circuit or incompatible initial conditions".into(),
+                    )
+                })?;
+                initial.split_solution(x)
+            } else {
+                let mut mna = self.system_at(time);
+                for c in &capacitors {
+                    c.companion(method, dt).stamp(&mut mna, c.a, c.b);
+                }
+                for l in &inductors {
+                    l.companion(method, dt).stamp(&mut mna, l.a, l.b);
+                }
+                let (a, b) = mna.system_matrix_and_rhs();
+                if step == 2 && matches!(self.integrator, TimeIntegrator::Bdf2) {
+                    factorization = None;
+                }
+                let lu = factorization.get_or_insert_with(|| a.lu());
+                let x = lu.solve(&b).ok_or_else(|| {
+                    SimulationError::InvalidConfig(format!("singular circuit at step {step}"))
+                })?;
+                mna.split_solution(x)
+            };
+            if voltages
+                .iter()
+                .chain(currents.iter())
+                .any(|x| !x.is_finite())
+            {
+                return Err(SimulationError::InvalidConfig(format!(
+                    "nonfinite solution at step {step}"
+                )));
+            }
+            let potential = |node: Node| node.map_or(0.0, |i| voltages[i].re);
+            let sources = self.voltage_sources.len();
+            for (idx, c) in capacitors.iter_mut().enumerate() {
+                let v = potential(c.a) - potential(c.b);
+                c.i_prev = if step == 0 {
+                    currents[sources + idx].re
+                } else {
+                    c.companion(method, dt).current(v)
+                };
+                c.v_prev2 = c.v_prev;
+                c.v_prev = v;
+            }
+            for l in &mut inductors {
+                let v = potential(l.a) - potential(l.b);
+                if step > 0 {
+                    let current = l.companion(method, dt).current(v);
+                    l.i_prev2 = l.i_prev;
+                    l.i_prev = current;
+                }
+                l.v_prev = v;
+            }
+            waveform.times.push(time);
+            waveform.node_voltages.push(voltages.map(|v| v.re));
+            waveform
+                .source_currents
+                .push(currents.rows(0, sources).map(|i| i.re));
+        }
+        self.waveform = waveform;
         Ok(())
     }
 }
@@ -528,16 +454,13 @@ pub fn write_transient_node_csv<W: Write>(
     waveform: &TransientWaveform,
     node_index: usize,
 ) -> io::Result<()> {
-    writeln!(w, "time,voltage")?;
-    for (idx, time) in waveform.times.iter().enumerate() {
-        let v = if node_index < waveform.node_voltages[idx].len() {
-            waveform.node_voltages[idx][node_index]
-        } else {
-            0.0
-        };
-        writeln!(w, "{:.16e},{:.16e}", time, v)?;
-    }
-    Ok(())
+    write_series(
+        &mut w,
+        &waveform.times,
+        &waveform.node_voltages,
+        node_index,
+        "voltage",
+    )
 }
 
 /// Writes a CSV of a voltage-source current over time (index follows stamping order per step).
@@ -546,14 +469,31 @@ pub fn write_transient_vsource_current_csv<W: Write>(
     waveform: &TransientWaveform,
     source_index: usize,
 ) -> io::Result<()> {
-    writeln!(w, "time,current")?;
-    for (idx, time) in waveform.times.iter().enumerate() {
-        let i = if source_index < waveform.source_currents[idx].len() {
-            waveform.source_currents[idx][source_index]
-        } else {
-            0.0
-        };
-        writeln!(w, "{:.16e},{:.16e}", time, i)?;
+    write_series(
+        &mut w,
+        &waveform.times,
+        &waveform.source_currents,
+        source_index,
+        "current",
+    )
+}
+
+fn write_series(
+    w: &mut impl Write,
+    times: &[Scalar],
+    samples: &[DVector<Scalar>],
+    index: usize,
+    label: &str,
+) -> io::Result<()> {
+    if times.len() != samples.len() || samples.iter().any(|row| index >= row.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("missing {label} samples for index {index}"),
+        ));
+    }
+    writeln!(w, "time,{label}")?;
+    for (time, row) in times.iter().zip(samples) {
+        writeln!(w, "{time:.16e},{:.16e}", row[index])?;
     }
     Ok(())
 }
@@ -561,6 +501,19 @@ pub fn write_transient_vsource_current_csv<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_rejects_missing_measurements_before_writing() {
+        let w = TransientWaveform {
+            times: vec![0.0],
+            node_voltages: vec![DVector::zeros(1)],
+            source_currents: vec![],
+        };
+        let mut output = Vec::new();
+        assert!(write_transient_node_csv(&mut output, &w, 1).is_err());
+        assert!(write_transient_vsource_current_csv(&mut output, &w, 0).is_err());
+        assert!(output.is_empty());
+    }
 
     struct DummyEngine;
 
@@ -578,5 +531,34 @@ mod tests {
         let mut engine = DummyEngine;
         let config = SimulationConfig::frequency("freq", 1.0);
         engine.run(&config).expect("valid config");
+    }
+
+    #[test]
+    fn natural_responses_start_at_the_given_state_and_decay() {
+        // Separate parallel RC and RL branches, both with a 1 ms time constant.
+        let config =
+            SimulationConfig::time("decay", Duration::from_millis(1), Duration::from_micros(10));
+        for method in [
+            TimeIntegrator::Trapezoidal,
+            TimeIntegrator::Bdf1,
+            TimeIntegrator::Bdf2,
+        ] {
+            let mut engine = MnaTransientEngine::new(2, method);
+            engine.add_resistor(Some(0), None, 1000.0);
+            engine.add_capacitor(Some(0), None, 1e-6, 2.0);
+            engine.add_resistor(Some(1), None, 10.0);
+            engine.add_inductor(Some(1), None, 0.01, 0.1);
+            for _ in 0..2 {
+                engine.run(&config).unwrap();
+                let w = engine.waveform();
+                assert_eq!(w.len(), 101);
+                for (k, v) in w.node_voltages.iter().enumerate() {
+                    let decay = (-0.01 * k as f64).exp();
+                    approx::assert_relative_eq!(v[0], 2.0 * decay, epsilon = 0.004);
+                    approx::assert_relative_eq!(v[1], -decay, epsilon = 0.002);
+                    assert!(w.source_currents[k].is_empty());
+                }
+            }
+        }
     }
 }

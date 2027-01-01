@@ -19,23 +19,38 @@ pub type CScalar = num_complex::Complex<Scalar>;
 pub type C3 = Vector3<CScalar>;
 
 /// Errors returned when fitting or evaluating splines.
-#[derive(Debug, Error, Clone, PartialEq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SplineError {
     /// Raised when there are not enough data points to fit a spline.
     #[error("spline requires at least two points, got {0}")]
     NotEnoughPoints(usize),
     /// Raised when input slices have different lengths.
     #[error("mismatched lengths: {left} vs {right}")]
-    MismatchedLengths { left: usize, right: usize },
+    MismatchedLengths {
+        /// Length of the first slice.
+        left: usize,
+
+        /// Length of the second slice.
+        right: usize,
+    },
     /// Raised when x-values are not strictly increasing.
     #[error("x values must be strictly increasing; check index {index}")]
-    NonIncreasing { index: usize },
+    NonIncreasing {
+        /// Zero based index of the invalid knot.
+        index: usize,
+    },
     /// Raised when an x-value is not finite.
     #[error("non-finite x value at index {index}")]
-    NonFiniteX { index: usize },
+    NonFiniteX {
+        /// Zero based index of the invalid knot.
+        index: usize,
+    },
     /// Raised when a y-value is not finite.
     #[error("non-finite y value at index {index}")]
-    NonFiniteY { index: usize },
+    NonFiniteY {
+        /// Zero based index of the invalid knot.
+        index: usize,
+    },
 }
 
 /// Natural cubic spline defined by knot points and per-segment coefficients.
@@ -81,7 +96,11 @@ impl NaturalCubicSpline {
 
         let mut alpha = vec![0.0; n];
         for i in 1..n - 1 {
-            alpha[i] = (3.0 / h[i]) * (ys[i + 1] - ys[i]) - (3.0 / h[i - 1]) * (ys[i] - ys[i - 1]);
+            alpha[i] = f64::mul_add(
+                3.0 / h[i - 1],
+                -(ys[i] - ys[i - 1]),
+                (3.0 / h[i]) * (ys[i + 1] - ys[i]),
+            );
         }
 
         let mut l = vec![0.0; n];
@@ -92,9 +111,9 @@ impl NaturalCubicSpline {
         z[0] = 0.0;
 
         for i in 1..n - 1 {
-            l[i] = 2.0 * (xs[i + 1] - xs[i - 1]) - h[i - 1] * mu[i - 1];
+            l[i] = f64::mul_add(h[i - 1], -mu[i - 1], 2.0 * (xs[i + 1] - xs[i - 1]));
             mu[i] = h[i] / l[i];
-            z[i] = (alpha[i] - h[i - 1] * z[i - 1]) / l[i];
+            z[i] = f64::mul_add(h[i - 1], -z[i - 1], alpha[i]) / l[i];
         }
 
         l[n - 1] = 1.0;
@@ -106,8 +125,9 @@ impl NaturalCubicSpline {
         let a_values = ys.to_vec();
 
         for j in (0..n - 1).rev() {
-            c[j] = z[j] - mu[j] * c[j + 1];
-            b[j] = (a_values[j + 1] - a_values[j]) / h[j] - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0;
+            c[j] = mu[j].mul_add(-c[j + 1], z[j]);
+            b[j] = (a_values[j + 1] - a_values[j]) / h[j]
+                - h[j] * 2.0f64.mul_add(c[j], c[j + 1]) / 3.0;
             d[j] = (c[j + 1] - c[j]) / (3.0 * h[j]);
         }
 
@@ -134,7 +154,7 @@ impl NaturalCubicSpline {
         let index = Self::segment_index(&self.xs, x);
         let dx = x - self.xs[index];
         let [a, b, c, d] = self.coeffs[index];
-        a + b * dx + c * dx * dx + d * dx * dx * dx
+        d.mul_add(dx, c).mul_add(dx, b).mul_add(dx, a)
     }
 
     fn segment_index(xs: &[Scalar], x: Scalar) -> usize {
@@ -252,8 +272,8 @@ mod tests {
         let ys: Vec<Scalar> = xs.iter().map(|x| 2.0 * x + 1.0).collect();
         let spline = NaturalCubicSpline::fit(&xs, &ys).unwrap();
 
-        assert_relative_eq!(spline.evaluate(0.5), 2.0 * 0.5 + 1.0, epsilon = 1.0e-12);
-        assert_relative_eq!(spline.evaluate(2.5), 2.0 * 2.5 + 1.0, epsilon = 1.0e-12);
+        assert_relative_eq!(spline.evaluate(0.5), 2.0, epsilon = 1.0e-12);
+        assert_relative_eq!(spline.evaluate(2.5), 6.0, epsilon = 1.0e-12);
     }
 
     #[test]
@@ -280,7 +300,7 @@ mod tests {
         let last_h = spline.xs[last_index + 1] - spline.xs[last_index];
 
         let second_start = 2.0 * first_c;
-        let second_end = 2.0 * last_c + 6.0 * last_d * last_h;
+        let second_end = (6.0 * last_d).mul_add(last_h, 2.0 * last_c);
 
         assert_relative_eq!(second_start, 0.0, epsilon = 1.0e-12);
         assert_relative_eq!(second_end, 0.0, epsilon = 1.0e-12);

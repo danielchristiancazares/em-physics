@@ -26,7 +26,7 @@ use nalgebra_sparse::CscMatrix;
 use num_complex::Complex;
 use std::cell::Cell;
 
-use super::solver::{SolverError, SolverStats, SparseSolver};
+use super::solver::{SolverError, SolverStats, SparseSolver, validate_numeric};
 use crate::math::Scalar;
 
 /// Convergence criteria for iterative solvers.
@@ -122,7 +122,7 @@ pub struct Ilu0Preconditioner {
 
 impl Ilu0Preconditioner {
     /// Creates a new ILU(0) preconditioner (unfactored).
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             l: None,
             u: None,
@@ -288,7 +288,7 @@ impl Ilu0Preconditioner {
     }
 
     /// Returns true if the preconditioner has been factored.
-    pub fn is_factored(&self) -> bool {
+    pub const fn is_factored(&self) -> bool {
         self.l.is_some() && self.u.is_some()
     }
 }
@@ -325,13 +325,21 @@ impl Default for Ilu0Preconditioner {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust
+/// use em_physics::circuits::solver::SparseSolver;
+/// use em_physics::circuits::sparse::SparseMnaBuilder;
+/// let mut circuit=SparseMnaBuilder::new(1,1);
+/// circuit.stamp_resistor(Some(0),None,2.0);
+/// circuit.stamp_current_source(Some(0),None,1.0.into());
+/// let (matrix,rhs)=circuit.finalize();
 /// use em_physics::circuits::iterative::{BiCGSTAB, ConvergenceCriteria};
 ///
 /// let mut solver = BiCGSTAB::new(ConvergenceCriteria::default());
 /// solver.symbolic(&matrix)?;
 /// solver.numeric(&matrix)?;
 /// let solution = solver.solve(&rhs)?;
+/// assert!((solution[0].re - 2.0).abs() < 1e-10);
+/// # Ok::<(),em_physics::circuits::solver::SolverError>(())
 /// ```
 pub struct BiCGSTAB {
     /// Convergence criteria.
@@ -350,7 +358,7 @@ pub struct BiCGSTAB {
 
 impl BiCGSTAB {
     /// Creates a new BiCGSTAB solver with specified convergence criteria.
-    pub fn new(criteria: ConvergenceCriteria) -> Self {
+    pub const fn new(criteria: ConvergenceCriteria) -> Self {
         Self {
             criteria,
             matrix: None,
@@ -497,6 +505,8 @@ impl BiCGSTAB {
 
 impl SparseSolver for BiCGSTAB {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.matrix = None;
+        self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
                 "Matrix must be square: {}x{}",
@@ -507,21 +517,16 @@ impl SparseSolver for BiCGSTAB {
 
         self.dimension = Some(matrix.nrows());
         self.nnz = Some(matrix.triplet_iter().count());
-        self.matrix = None; // Will be set in numeric phase
-
         Ok(())
     }
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.matrix = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
 
-        if matrix.nrows() != dim {
-            return Err(SolverError::InvalidMatrix(
-                "Matrix dimensions changed since symbolic phase".into(),
-            ));
-        }
+        validate_numeric(matrix, dim)?;
 
         // Store matrix for solve phase
         self.matrix = Some(matrix.clone());
@@ -646,12 +651,12 @@ impl GMRES {
     ///
     /// # Arguments
     ///
-    /// * `restart` - Krylov subspace dimension (typically 20-50). Higher = more memory, fewer restarts.
+    /// * `restart` - Zero selects one iteration per cycle. Krylov subspace dimension (typically 20-50). Higher = more memory, fewer restarts.
     /// * `criteria` - Convergence tolerances and iteration limits
     pub fn new(restart: usize, criteria: ConvergenceCriteria) -> Self {
         Self {
             criteria,
-            restart,
+            restart: restart.max(1),
             matrix: None,
             dimension: None,
             nnz: None,
@@ -699,23 +704,13 @@ impl GMRES {
     fn gmres_cycle(
         &self,
         matrix: &CscMatrix<Complex<Scalar>>,
-        rhs: &DVector<Complex<Scalar>>,
+        residual: &DVector<Complex<Scalar>>,
         x: &mut DVector<Complex<Scalar>>,
-    ) -> Result<Scalar, SolverError> {
-        let n = matrix.nrows();
-        let m = self.restart.min(n);
-
-        // Compute initial residual
-        let ax = matvec(matrix, x);
-        let mut r = rhs - ax;
-        let beta = r.norm();
-
-        if beta < 1e-30 {
-            return Ok(beta);
-        }
-
-        // Normalize first basis vector
-        let v1 = r.map(|ri| ri / beta);
+        m: usize,
+        rhs_norm: Scalar,
+    ) -> Result<usize, SolverError> {
+        let beta = residual.norm();
+        let v1 = residual.map(|ri| ri / beta);
 
         // Krylov basis V (stored as Vec of vectors to avoid large allocations)
         let mut v_basis: Vec<DVector<Complex<Scalar>>> = vec![v1];
@@ -745,16 +740,9 @@ impl GMRES {
 
             h_col[i + 1] = Complex::new(w.norm(), 0.0);
 
-            // Check for breakdown
-            if h_col[i + 1].norm() < 1e-30 {
-                // Lucky breakdown: exact solution found
-                h_matrix.push(h_col);
-                break;
-            }
-
-            // Normalize new basis vector
-            let v_new = w.map(|wi| wi / h_col[i + 1]);
-            v_basis.push(v_new);
+            // Even when the Krylov space stops growing, rotate this column
+            // before back substitution.
+            let subdiagonal = h_col[i + 1].re;
 
             // Apply previous Givens rotations to new column
             Self::apply_givens_rotation(&mut h_col, &cs, &sn, i);
@@ -774,25 +762,11 @@ impl GMRES {
 
             h_matrix.push(h_col);
 
-            // Check convergence
-            let residual_norm = g[i + 1].norm();
-            if self.criteria.is_converged(residual_norm, beta) {
-                // Back-solve upper triangular system Hy = g[0..i+1]
-                let mut y = DVector::zeros(i + 1);
-                for k in (0..=i).rev() {
-                    let mut sum = g[k];
-                    for j in (k + 1)..=i {
-                        sum -= h_matrix[j][k] * y[j];
-                    }
-                    y[k] = sum / h_matrix[k][k];
-                }
-
-                // Update solution: x = x₀ + Vy
-                for j in 0..=i {
-                    *x += v_basis[j].map(|vj| vj * y[j]);
-                }
-
-                return Ok(residual_norm);
+            if subdiagonal == 0.0 || self.criteria.is_converged(g[i + 1].norm(), rhs_norm) {
+                break;
+            }
+            if i + 1 < m {
+                v_basis.push(w.unscale(subdiagonal));
             }
         }
 
@@ -804,6 +778,9 @@ impl GMRES {
             for j in (k + 1)..dim {
                 sum -= h_matrix[j][k] * y[j];
             }
+            if h_matrix[k][k] == Complex::default() {
+                return Err(SolverError::SingularMatrix);
+            }
             y[k] = sum / h_matrix[k][k];
         }
 
@@ -812,7 +789,7 @@ impl GMRES {
             *x += v_basis[j].map(|vj| vj * y[j]);
         }
 
-        Ok(g[dim].norm())
+        Ok(dim)
     }
 
     /// Solves using GMRES with restart.
@@ -826,39 +803,39 @@ impl GMRES {
         let mut x = x0.map_or_else(|| DVector::zeros(n), |x| x.clone());
 
         let rhs_norm = rhs.norm();
-        let max_restarts = self.criteria.max_iterations / self.restart.max(1);
-
-        for restart_count in 0..max_restarts {
-            let residual = self.gmres_cycle(matrix, rhs, &mut x)?;
-
-            // Check global convergence
-            if self.criteria.is_converged(residual, rhs_norm) {
-                let total_iters = restart_count * self.restart
-                    + self
-                        .restart
-                        .min(self.criteria.max_iterations % self.restart);
-                self.last_iterations.set(Some(total_iters));
-                self.last_residual.set(Some(residual));
+        let mut iterations = 0;
+        loop {
+            // The projected residual can underestimate the error after loss
+            // of orthogonality. Verify with the original system on each restart.
+            let residual = rhs - matvec(matrix, &x);
+            let norm = residual.norm();
+            self.last_iterations.set(Some(iterations));
+            self.last_residual.set(Some(norm));
+            if !norm.is_finite() {
+                return Err(SolverError::NumericalInstability(
+                    "nonfinite GMRES residual".into(),
+                ));
+            }
+            if norm == 0.0 || self.criteria.is_converged(norm, rhs_norm) {
                 return Ok(x);
             }
+            let remaining = self.criteria.max_iterations - iterations;
+            if remaining == 0 {
+                return Err(SolverError::ConvergenceFailure {
+                    iterations,
+                    residual_norm: norm,
+                });
+            }
+            let m = self.restart.min(n).min(remaining);
+            iterations += self.gmres_cycle(matrix, &residual, &mut x, m, rhs_norm)?;
         }
-
-        // Compute final residual
-        let ax = matvec(matrix, &x);
-        let final_residual = (rhs - ax).norm();
-
-        self.last_iterations.set(Some(self.criteria.max_iterations));
-        self.last_residual.set(Some(final_residual));
-
-        Err(SolverError::ConvergenceFailure {
-            iterations: self.criteria.max_iterations,
-            residual_norm: final_residual,
-        })
     }
 }
 
 impl SparseSolver for GMRES {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.matrix = None;
+        self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
                 "Matrix must be square: {}x{}",
@@ -869,21 +846,16 @@ impl SparseSolver for GMRES {
 
         self.dimension = Some(matrix.nrows());
         self.nnz = Some(matrix.triplet_iter().count());
-        self.matrix = None;
-
         Ok(())
     }
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.matrix = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
 
-        if matrix.nrows() != dim {
-            return Err(SolverError::InvalidMatrix(
-                "Matrix dimensions changed since symbolic phase".into(),
-            ));
-        }
+        validate_numeric(matrix, dim)?;
 
         self.matrix = Some(matrix.clone());
         Ok(())
@@ -932,7 +904,7 @@ impl SparseSolver for GMRES {
             residual_norm: last_res,
             memory_bytes: Some(
                 // Estimate: m basis vectors + Hessenberg matrix
-                (self.restart + 1)
+                (self.restart.min(rhs.len()) + 1)
                     * self.dimension.unwrap_or(0)
                     * std::mem::size_of::<Complex<Scalar>>(),
             ),
@@ -1055,6 +1027,29 @@ mod tests {
             "Took {} iterations",
             stats.iterations.unwrap()
         );
+    }
+
+    #[test]
+    fn gmres_uses_partial_cycle_and_reports_actual_iterations() {
+        // For a scalar matrix one Arnoldi step spans the exact solution.
+        let mut coo = nalgebra_sparse::coo::CooMatrix::new(1, 1);
+        coo.push(0, 0, Complex::new(0.0, 2.0));
+        let matrix = CscMatrix::from(&coo);
+        let mut solver = GMRES::new(
+            30,
+            ConvergenceCriteria {
+                max_iterations: 1,
+                ..Default::default()
+            },
+        );
+        solver.symbolic(&matrix).unwrap();
+        solver.numeric(&matrix).unwrap();
+        let (x, stats) = solver
+            .solve_with_stats(&DVector::from_element(1, Complex::new(4.0, 0.0)))
+            .unwrap();
+        assert_relative_eq!(x[0].im, -2.0);
+        assert_eq!(stats.iterations, Some(1));
+        assert_relative_eq!(stats.residual_norm.unwrap(), 0.0);
     }
 
     #[test]

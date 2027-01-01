@@ -57,13 +57,16 @@ impl Network {
                 let mut admittance = Complex::<Scalar>::default();
                 for component in &self.members {
                     let z = component.impedance(omega);
-                    if z.norm() <= Scalar::EPSILON {
-                        return Complex::new(Scalar::INFINITY, 0.0);
+                    if z == Complex::default() {
+                        return Complex::default();
+                    }
+                    if z.is_infinite() {
+                        continue;
                     }
                     admittance += Complex::new(1.0, 0.0) / z;
                 }
 
-                if admittance.norm() <= Scalar::EPSILON {
+                if admittance == Complex::default() {
                     Complex::new(Scalar::INFINITY, 0.0)
                 } else {
                     Complex::new(1.0, 0.0) / admittance
@@ -82,7 +85,7 @@ impl Network {
 
     /// Returns the connection topology.
     #[must_use]
-    pub fn connection_kind(&self) -> ConnectionKind {
+    pub const fn connection_kind(&self) -> ConnectionKind {
         self.connection
     }
 
@@ -142,6 +145,16 @@ mod tests {
         network.add_component(Resistor::new("R2", 100.0));
         let z = network.impedance(1.0);
         assert_relative_eq!(z.re, 50.0);
+    }
+
+    #[test]
+    fn dc_parallel_open_and_short() {
+        let mut net = Network::new("dc", ConnectionKind::Parallel);
+        net.add_component(Resistor::new("R", 50.0));
+        net.add_component(Capacitor::new("C", 1e-6));
+        assert_relative_eq!(net.impedance(0.0).re, 50.0);
+        net.add_component(crate::circuits::component::Inductor::new("L", 1e-3));
+        assert_relative_eq!(net.impedance(0.0).norm(), 0.0);
     }
 
     #[test]

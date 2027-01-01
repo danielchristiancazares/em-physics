@@ -29,7 +29,7 @@ use crate::math::Scalar;
 
 /// Permutation vector representing a reordering of rows/columns.
 ///
-/// perm[i] = j means the i-th row/column in the new ordering corresponds
+/// `perm[i] = j` means the i-th row/column in the new ordering corresponds
 /// to the j-th row/column in the original matrix.
 pub type Permutation = Vec<usize>;
 
@@ -97,7 +97,13 @@ fn find_peripheral_node(adj: &[Vec<usize>]) -> usize {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust
+/// use em_physics::circuits::ordering::{rcm_ordering,permute_matrix};
+/// use em_physics::circuits::sparse::SparseMnaBuilder;
+/// let mut circuit=SparseMnaBuilder::new(1,1);
+/// circuit.stamp_resistor(Some(0),None,2.0);
+/// circuit.stamp_current_source(Some(0),None,1.0.into());
+/// let (matrix,rhs)=circuit.finalize();
 /// let perm = rcm_ordering(&matrix);
 /// let reordered = permute_matrix(&matrix, &perm);
 /// ```
@@ -142,8 +148,8 @@ pub fn rcm_ordering(matrix: &CscMatrix<Complex<Scalar>>) -> Permutation {
     }
 
     // Add any unvisited nodes (disconnected components)
-    for i in 0..n {
-        if !visited[i] {
+    for (i, seen) in visited.iter().enumerate() {
+        if !seen {
             ordering.push(i);
         }
     }
@@ -154,20 +160,25 @@ pub fn rcm_ordering(matrix: &CscMatrix<Complex<Scalar>>) -> Permutation {
     ordering
 }
 
+fn inverse_permutation(perm: &Permutation) -> Permutation {
+    let mut positions = vec![0; perm.len()];
+    for (new, &old) in perm.iter().enumerate() {
+        positions[old] = new;
+    }
+    positions
+}
+
 /// Computes the bandwidth of a matrix given a permutation.
 ///
-/// Bandwidth is max_i max_j |perm[i] - perm[j]| where A[i,j] ≠ 0.
+/// Bandwidth is the largest distance from the diagonal after reordering.
 /// Lower bandwidth indicates better ordering for banded algorithms.
 pub fn compute_bandwidth(matrix: &CscMatrix<Complex<Scalar>>, perm: &Permutation) -> usize {
+    let positions = inverse_permutation(perm);
     let mut max_bandwidth = 0;
 
     for (row, col, _val) in matrix.triplet_iter() {
         if row != col {
-            let bandwidth = if perm[row] > perm[col] {
-                perm[row] - perm[col]
-            } else {
-                perm[col] - perm[row]
-            };
+            let bandwidth = positions[row].abs_diff(positions[col]);
 
             if bandwidth > max_bandwidth {
                 max_bandwidth = bandwidth;
@@ -188,11 +199,7 @@ pub fn permute_matrix(
 ) -> CscMatrix<Complex<Scalar>> {
     let n = matrix.nrows();
 
-    // Create inverse permutation
-    let mut inv_perm = vec![0; n];
-    for (new_idx, &old_idx) in perm.iter().enumerate() {
-        inv_perm[old_idx] = new_idx;
-    }
+    let inv_perm = inverse_permutation(perm);
 
     // Build permuted matrix using COO
     let mut coo = nalgebra_sparse::coo::CooMatrix::new(n, n);
@@ -343,6 +350,14 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_uses_positions_in_the_new_order() {
+        let mut coo = nalgebra_sparse::coo::CooMatrix::new(3, 3);
+        coo.push(0, 1, Complex::new(1.0, 0.0));
+        // Old rows 0 and 1 move to positions 2 and 0.
+        assert_eq!(compute_bandwidth(&CscMatrix::from(&coo), &vec![1, 2, 0]), 2);
+    }
+
+    #[test]
     fn rcm_ordering_covers_all_nodes() {
         // Mesh matrix (2D grid)
         let grid = 4;
@@ -368,7 +383,7 @@ mod tests {
 
         // Check all nodes appear exactly once
         assert_eq!(perm.len(), n);
-        let mut sorted = perm.clone();
+        let mut sorted = perm;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..n).collect::<Vec<_>>());
     }

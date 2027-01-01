@@ -1,5 +1,8 @@
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
 #![warn(clippy::all, clippy::cargo, clippy::nursery, missing_docs)]
+#![allow(
+    clippy::cargo_common_metadata,
+    reason = "The package intentionally omits the maintainer's personal repository URL"
+)]
 #![doc = include_str!("../README.md")]
 
 /// Circuit components, networks, and solvers.

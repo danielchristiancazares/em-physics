@@ -31,7 +31,7 @@ impl Resistor {
 
     /// Resistance magnitude in ohms.
     #[must_use]
-    pub fn resistance(&self) -> Scalar {
+    pub const fn resistance(&self) -> Scalar {
         self.resistance.value()
     }
 }
@@ -66,7 +66,7 @@ impl Capacitor {
 
     /// Returns the capacitance magnitude in farads.
     #[must_use]
-    pub fn capacitance(&self) -> Scalar {
+    pub const fn capacitance(&self) -> Scalar {
         self.capacitance.value()
     }
 }
@@ -105,7 +105,7 @@ impl Inductor {
 
     /// Returns the inductance magnitude in henries.
     #[must_use]
-    pub fn inductance(&self) -> Scalar {
+    pub const fn inductance(&self) -> Scalar {
         self.inductance.value()
     }
 }
@@ -176,7 +176,7 @@ impl Switch {
 
     /// Effective resistance in the current state.
     #[must_use]
-    pub fn effective_resistance(&self) -> Scalar {
+    pub const fn effective_resistance(&self) -> Scalar {
         if self.closed {
             self.on_resistance
         } else {

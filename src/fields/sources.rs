@@ -201,7 +201,7 @@ mod tests {
         // Observation point at radius rho = 0.1 m from axis, z=0.
         let p = R3::new(0.1, 0.0, 0.0);
         let b = magnetic_field_from_lines(p, &lines);
-        let b_mag = (b[0].norm().powi(2) + b[1].norm().powi(2) + b[2].norm().powi(2)).sqrt();
+        let b_mag = b.norm();
         // Infinite-wire reference: μ0 I / (2π ρ)
         let ref_val = VACUUM_PERMEABILITY / (2.0 * std::f64::consts::PI * 0.1);
         // Expect within ~2% for finite length

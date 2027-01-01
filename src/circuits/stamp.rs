@@ -20,7 +20,7 @@ pub struct AcContext {
 impl AcContext {
     /// DC context (ω = 0).
     #[must_use]
-    pub fn dc() -> Self {
+    pub const fn dc() -> Self {
         Self { omega: 0.0 }
     }
 }
@@ -41,16 +41,14 @@ impl NodalBuilder {
         }
     }
 
-    fn idx(n: Node) -> Option<usize> {
+    const fn idx(n: Node) -> Option<usize> {
         n
     }
 
     /// Stamps a resistor of resistance `r` between nodes `a` and `b`.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        if r == 0.0 {
-            return; // avoid inf conductance; future: handle as short constraint
-        }
-        let g = Complex::new(1.0 / r, 0.0);
+        // Use the same finite short approximation as a DC inductor.
+        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
         self.stamp_admittance(a, b, g);
     }
 
@@ -78,7 +76,7 @@ impl NodalBuilder {
         self.stamp_admittance(a, b, y);
     }
 
-    /// Stamps a current source `i` from node `pos` to `neg` (into the network).
+    /// Stamps a current source `i` injected at `pos` and withdrawn at `neg`.
     pub fn stamp_current_source(&mut self, pos: Node, neg: Node, i: Complex<Scalar>) {
         if let Some(p) = Self::idx(pos) {
             self.i[p] += i;
@@ -171,20 +169,18 @@ impl MnaBuilder {
         self.b = nb;
     }
 
-    fn node_index(n: Node) -> Option<usize> {
+    const fn node_index(n: Node) -> Option<usize> {
         n
     }
 
-    fn k_idx(&self, k: usize) -> usize {
+    const fn k_idx(&self, k: usize) -> usize {
         self.n + k
     }
 
     /// Stamps a resistor `r` between nodes `a` and `b`.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        if r == 0.0 {
-            return;
-        }
-        let g = Complex::new(1.0 / r, 0.0);
+        // Use the same finite short approximation as a DC inductor.
+        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
         match (Self::node_index(a), Self::node_index(b)) {
             (Some(i), Some(j)) => {
                 self.a[(i, i)] += g;
@@ -198,7 +194,7 @@ impl MnaBuilder {
         }
     }
 
-    /// Stamps a current source `i` from `pos` to `neg`.
+    /// Stamps a current source `i` injected at `pos` and withdrawn at `neg`.
     pub fn stamp_current_source(&mut self, pos: Node, neg: Node, i: Complex<Scalar>) {
         if let Some(p) = Self::node_index(pos) {
             self.b[p] += i;
@@ -367,7 +363,9 @@ impl MnaBuilder {
             report.cond_estimate = Some(max_d / min_d);
         }
 
-        let sol = lu.solve(&self.b);
+        let sol = lu
+            .solve(&self.b)
+            .filter(|x| x.iter().all(|v| v.is_finite()));
         report.success = sol.is_some();
         if !report.floating_nodes.is_empty() {
             report
@@ -396,7 +394,7 @@ impl MnaBuilder {
 
     /// Returns (node_count, source_count).
     #[must_use]
-    pub fn dimensions(&self) -> (usize, usize) {
+    pub const fn dimensions(&self) -> (usize, usize) {
         (self.n, self.m)
     }
 
@@ -462,6 +460,14 @@ impl MnaBuilder {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn zero_ohm_branch_clamps_injected_current() {
+        let mut circuit = MnaBuilder::new(1);
+        circuit.stamp_resistor(Some(0), None, 0.0);
+        circuit.stamp_current_source(Some(0), None, 1.0.into());
+        approx::assert_relative_eq!(circuit.solve().unwrap()[0].re, 0.0, epsilon = 2e-12);
+    }
 
     #[test]
     fn dc_resistor_with_current_source() {

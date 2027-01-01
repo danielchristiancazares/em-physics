@@ -63,7 +63,7 @@ pub fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "em-physics: Interactive Circuit & Field Demo".into(),
-                resolution: (1200.0, 720.0).into(),
+                resolution: (1200.0_f32, 720.0_f32).into(),
                 present_mode: bevy::window::PresentMode::AutoVsync,
                 ..default()
             }),
@@ -72,7 +72,7 @@ pub fn main() {
         .add_systems(Startup, setup)
         .add_systems(
             Update,
-            (handle_input, recompute_circuit, update_visuals, update_text),
+            (handle_input, recompute_circuit, update_visuals, update_text).chain(),
         )
         .run();
 }
@@ -238,7 +238,8 @@ fn recompute_circuit(mut state: ResMut<CircuitState>) {
         let r = state.switches[i].effective_resistance();
         state.branch_currents[i] = if r < 1e11 { v0 / r } else { 0.0 };
     }
-    state.source_current = source_currents.get(0).map(|c| c.re).unwrap_or(0.0);
+    // MNA counts current entering the positive terminal. Display delivered power.
+    state.source_current = -source_currents[0].re;
     state.power = state.node_voltage * state.source_current;
 
     // Field estimates using line-current model
@@ -338,7 +339,7 @@ fn update_text(state: Res<CircuitState>, mut query: Query<&mut Text, With<InfoTe
 
     let display_text = format!(
         "Gate toggles: [{}]  (press 1/2/3, space to invert)\n\
-Node voltage: {:.3} V   Source current: {:.3} A   Power: {:.3} W\n{}\n|B| at probe: {:.3} μT   |E| (60 Hz): {:.3} mV/m",
+Node voltage: {:.3} V   Supply current: {:.3} A   Delivered power: {:.3} W\n{}\n|B| at probe: {:.3} μT   |E| (60 Hz): {:.3} mV/m",
         gate_labels.join("  "),
         state.node_voltage,
         state.source_current,
@@ -351,7 +352,6 @@ Node voltage: {:.3} V   Source current: {:.3} A   Power: {:.3} W\n{}\n|B| at pro
     // Print to console for debugging
     println!("\n{}", display_text);
 
-    // Update text entity (may not render on WSLg)
     if let Ok(mut text) = query.get_single_mut() {
         text.sections[0].value = display_text;
     }

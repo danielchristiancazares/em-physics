@@ -26,12 +26,24 @@ use crate::math::Scalar;
 type CScalar = Complex<Scalar>;
 
 /// Error types for Vector Fitting operations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VFError {
     /// Input frequency and sample arrays have different lengths.
-    LengthMismatch { frequencies: usize, samples: usize },
+    LengthMismatch {
+        /// Number of frequencies.
+        frequencies: usize,
+
+        /// Number of response samples.
+        samples: usize,
+    },
     /// Not enough frequency samples for the requested number of poles.
-    InsufficientSamples { samples: usize, poles: usize },
+    InsufficientSamples {
+        /// Number of response samples.
+        samples: usize,
+
+        /// Requested pole count.
+        poles: usize,
+    },
     /// The linear system became singular during fitting.
     SingularSystem,
     /// Eigenvalue computation failed during pole relocation.
@@ -110,7 +122,7 @@ impl RationalModel {
 
     /// Returns the number of poles in the model.
     #[must_use]
-    pub fn pole_count(&self) -> usize {
+    pub const fn pole_count(&self) -> usize {
         self.poles.len()
     }
 
@@ -128,7 +140,7 @@ pub struct VFConfig {
     pub n_poles: usize,
     /// Maximum iterations for pole relocation.
     pub max_iter: usize,
-    /// Convergence tolerance (relative pole movement).
+    /// Convergence tolerance (relative pole movement or relative RMS error).
     pub tol: Scalar,
     /// Whether to enforce stability by flipping unstable poles.
     pub enforce_stable: bool,
@@ -187,7 +199,7 @@ fn initial_poles(f_min: Scalar, f_max: Scalar, n_poles: usize) -> Vec<CScalar> {
         } else {
             0.5
         };
-        let f = (log_min + t * (log_max - log_min)).exp();
+        let f = f64::mul_add(t, log_max - log_min, log_min).exp();
         let omega = 2.0 * PI * f;
         // Small negative real part for stability (1% damping)
         let alpha = -omega * 0.01;
@@ -208,8 +220,6 @@ fn initial_poles(f_min: Scalar, f_max: Scalar, n_poles: usize) -> Vec<CScalar> {
 /// Compute new poles from the sigma function residues.
 ///
 /// The new poles are eigenvalues of the matrix: diag(old_poles) - ones * sigma^T.
-/// Since nalgebra doesn't support eigenvalues of complex matrices directly, we
-/// convert to a real 2n×2n block matrix representation.
 fn new_poles_from_sigma(
     old_poles: &[CScalar],
     sigma_residues: &[CScalar],
@@ -219,58 +229,45 @@ fn new_poles_from_sigma(
         return Ok(Vec::new());
     }
 
-    // Build the complex matrix H = diag(poles) - ones * sigma^T
-    // Then convert to real 2n×2n representation:
-    // For complex a+bi, the real block is [[a, -b], [b, a]]
-    let mut h_real = DMatrix::<Scalar>::zeros(2 * n, 2 * n);
+    // A real block embedding also contains the conjugate spectrum. Selecting
+    // every other eigenvalue can lose a pole even for a real transfer function.
+    let h = DMatrix::from_fn(n, n, |i, j| {
+        let diagonal = if i == j {
+            old_poles[i]
+        } else {
+            CScalar::default()
+        };
+        diagonal - sigma_residues[j]
+    });
+    let schur = nalgebra::linalg::Schur::try_new(h, Scalar::EPSILON, 1000)
+        .ok_or(VFError::EigenvalueFailed)?;
+    let (_, triangular) = schur.unpack();
+    Ok(triangular.diagonal().iter().copied().collect())
+}
 
-    for i in 0..n {
-        // Diagonal: old_poles[i]
-        let diag_re = old_poles[i].re;
-        let diag_im = old_poles[i].im;
-
-        // Place the 2x2 block for diagonal element
-        h_real[(2 * i, 2 * i)] = diag_re;
-        h_real[(2 * i, 2 * i + 1)] = -diag_im;
-        h_real[(2 * i + 1, 2 * i)] = diag_im;
-        h_real[(2 * i + 1, 2 * i + 1)] = diag_re;
-
-        // Subtract sigma_residues contribution (rank-1 update)
-        for j in 0..n {
-            let sr_re = sigma_residues[j].re;
-            let sr_im = sigma_residues[j].im;
-
-            h_real[(2 * i, 2 * j)] -= sr_re;
-            h_real[(2 * i, 2 * j + 1)] -= -sr_im;
-            h_real[(2 * i + 1, 2 * j)] -= sr_im;
-            h_real[(2 * i + 1, 2 * j + 1)] -= sr_re;
+fn least_squares(
+    mut a: DMatrix<CScalar>,
+    b: &DVector<CScalar>,
+) -> Result<DVector<CScalar>, VFError> {
+    // Balance constant, proportional and reciprocal columns before truncating
+    // small singular values. They can differ by many orders of magnitude.
+    let mut scales = Vec::with_capacity(a.ncols());
+    for mut col in a.column_iter_mut() {
+        let scale = col.norm();
+        if !scale.is_finite() {
+            return Err(VFError::SingularSystem);
         }
+        let scale = if scale == 0.0 { 1.0 } else { scale };
+        col.unscale_mut(scale);
+        scales.push(scale);
     }
-
-    // Compute eigenvalues of the real 2n×2n matrix
-    let eig = h_real.complex_eigenvalues();
-
-    // Extract complex eigenvalues (they come in conjugate pairs from real matrix)
-    // We only need n of them (one from each pair)
-    let mut poles: Vec<CScalar> = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < eig.len() && poles.len() < n {
-        let e = eig[i];
-        poles.push(e);
-        // Skip conjugate if present (eigenvalues with nonzero imag part come in pairs)
-        if e.im.abs() > 1e-10 && i + 1 < eig.len() {
-            i += 1; // Skip the conjugate
-        }
-        i += 1;
+    let svd = nalgebra::linalg::SVD::try_new(a, true, true, Scalar::EPSILON * 5.0, 1000)
+        .ok_or(VFError::SingularSystem)?;
+    let mut solution = svd.solve(b, 1e-12).map_err(|_| VFError::SingularSystem)?;
+    for (x, scale) in solution.iter_mut().zip(scales) {
+        *x /= scale;
     }
-
-    // If we still need more poles, we might have real eigenvalues
-    // Ensure we have exactly n poles
-    while poles.len() < n && poles.len() < eig.len() {
-        poles.push(eig[poles.len()]);
-    }
-
-    Ok(poles)
+    Ok(solution)
 }
 
 /// Perform one iteration of the VF algorithm.
@@ -318,8 +315,7 @@ fn vf_iteration(
     }
 
     // Solve via SVD (least squares for overdetermined system)
-    let svd = a.svd(true, true);
-    let x = svd.solve(&b, 1e-12).map_err(|_| VFError::SingularSystem)?;
+    let x = least_squares(a, &b)?;
 
     // Extract σ coefficients
     let col_offset = if config.fit_e { 2 } else { 1 };
@@ -355,8 +351,7 @@ fn compute_residues(
         }
     }
 
-    let svd = a.svd(true, true);
-    let x = svd.solve(&b, 1e-12).map_err(|_| VFError::SingularSystem)?;
+    let x = least_squares(a, &b)?;
 
     let residues: Vec<CScalar> = (0..n_poles).map(|k| x[k]).collect();
     let d = x[n_poles];
@@ -426,7 +421,7 @@ fn pole_change(old: &[CScalar], new: &[CScalar]) -> Scalar {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust
 /// use em_physics::circuits::vf::{fit, VFConfig};
 /// use num_complex::Complex;
 ///
@@ -463,8 +458,7 @@ pub fn fit(
     let n_poles = config.n_poles;
 
     // Need at least 2*n_poles + 2 samples for the overdetermined system
-    let min_samples = 2 * n_poles + 2;
-    if n_freq < min_samples {
+    if n_poles > n_freq.saturating_sub(2) / 2 || n_freq < 2 {
         return Err(VFError::InsufficientSamples {
             samples: n_freq,
             poles: n_poles,
@@ -485,6 +479,10 @@ pub fn fit(
     let f_max = frequencies_hz.iter().cloned().fold(0.0, Scalar::max);
     let mut poles = initial_poles(f_min, f_max, n_poles);
 
+    if samples.iter().any(|v| !v.is_finite()) || s_points.iter().any(|v| !v.is_finite()) {
+        return Err(VFError::SingularSystem);
+    }
+    let rms = (samples.iter().map(|h| h.norm_sqr()).sum::<Scalar>() / n_freq as Scalar).sqrt();
     // Iterative pole relocation
     for iter in 0..config.max_iter {
         let poles_prev = poles.clone();
@@ -503,9 +501,10 @@ pub fn fit(
 
         // Check convergence
         let rel_change = pole_change(&poles_prev, &poles);
-        if rel_change < config.tol {
-            let model = compute_residues(&s_points, samples, &poles, config)?;
-            let rmse = compute_rmse(&s_points, samples, &model);
+        // Redundant poles with zero residues need not settle even for an exact fit.
+        let model = compute_residues(&s_points, samples, &poles, config)?;
+        let rmse = compute_rmse(&s_points, samples, &model);
+        if rel_change < config.tol || rmse <= config.tol * rms {
             return Ok(VFResult {
                 model,
                 iterations: iter + 1,

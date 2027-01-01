@@ -21,7 +21,7 @@ pub struct RLGC {
 impl RLGC {
     /// Lossless line parameters (R=G=0).
     #[must_use]
-    pub fn lossless(l_per_m: Scalar, c_per_m: Scalar) -> Self {
+    pub const fn lossless(l_per_m: Scalar, c_per_m: Scalar) -> Self {
         Self {
             r_per_m: 0.0,
             l_per_m,
@@ -44,13 +44,13 @@ pub struct TransmissionLine {
 impl TransmissionLine {
     /// Line of length `length_m` with the given RLGC per-unit parameters.
     #[must_use]
-    pub fn new(length_m: Scalar, rlgc: RLGC) -> Self {
+    pub const fn new(length_m: Scalar, rlgc: RLGC) -> Self {
         Self { length_m, rlgc }
     }
 
     /// Lossless line shortcut.
     #[must_use]
-    pub fn lossless(length_m: Scalar, l_per_m: Scalar, c_per_m: Scalar) -> Self {
+    pub const fn lossless(length_m: Scalar, l_per_m: Scalar, c_per_m: Scalar) -> Self {
         Self::new(length_m, RLGC::lossless(l_per_m, c_per_m))
     }
 
@@ -68,6 +68,9 @@ impl TransmissionLine {
         let series = C::new(r, 0.0) + jw * l;
         let shunt = C::new(g, 0.0) + jw * c;
 
+        if series == C::default() {
+            return TwoPort::shunt_admittance(shunt * self.length_m);
+        }
         // Guard against degenerate shunt
         if shunt.norm() == 0.0 {
             // Acts as pure series; approximate extremely large Zc
@@ -104,6 +107,9 @@ impl TransmissionLine {
         let jw = j * omega;
         let series = C::new(r, 0.0) + jw * l;
         let shunt = C::new(g, 0.0) + jw * c;
+        if series == C::default() {
+            return z_load / (1.0 + shunt * self.length_m * z_load);
+        }
         if shunt.norm() == 0.0 {
             return z_load + C::new(series.re * self.length_m, series.im * self.length_m);
         }
@@ -142,6 +148,15 @@ mod tests_ext {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn dc_leakage_loads_both_ends_in_parallel() {
+        let mut tl = TransmissionLine::lossless(2.0, 1e-6, 1e-9);
+        tl.rlgc.g_per_m = 0.005;
+        let load = C::new(100.0, 0.0);
+        assert_relative_eq!(tl.input_impedance(0.0, load).re, 50.0);
+        assert_relative_eq!(tl.to_twoport(0.0).input_impedance(load).re, 50.0);
+    }
 
     #[test]
     fn identity_when_length_zero() {

@@ -9,6 +9,7 @@ pub use crate::circuits::{
         PassivityReport, PassivityResult, ReferenceImpedance, ReferenceImpedanceError,
         read_touchstone, read_touchstone_checked,
     },
+    spice::SpiceCircuit,
     stamp::{AcContext, MnaBuilder, NodalBuilder},
     transmission::TransmissionLine,
     twoport::TwoPort,

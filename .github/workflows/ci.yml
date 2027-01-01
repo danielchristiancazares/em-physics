@@ -1,0 +1,20 @@
+name: Rust
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --features sparse
+      - run: cargo test --locked --features serde
+      - run: cargo test --locked --all-features
+      - run: cargo doc --locked --all-features --no-deps
+      - run: cargo package --locked --all-features

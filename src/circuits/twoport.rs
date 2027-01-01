@@ -24,7 +24,7 @@ pub struct TwoPort {
 impl TwoPort {
     /// Identity two-port (through connection): [[1, 0], [0, 1]].
     #[must_use]
-    pub fn identity() -> Self {
+    pub const fn identity() -> Self {
         Self {
             a: C::new(1.0, 0.0),
             b: C::new(0.0, 0.0),
@@ -35,19 +35,19 @@ impl TwoPort {
 
     /// Constructs a two-port from explicit ABCD elements.
     #[must_use]
-    pub fn from_abcd(a: C, b: C, c: C, d: C) -> Self {
+    pub const fn from_abcd(a: C, b: C, c: C, d: C) -> Self {
         Self { a, b, c, d }
     }
 
     /// Series impedance `Z` represented as a two-port.
     #[must_use]
-    pub fn series_impedance(z: C) -> Self {
+    pub const fn series_impedance(z: C) -> Self {
         Self::from_abcd(C::new(1.0, 0.0), z, C::new(0.0, 0.0), C::new(1.0, 0.0))
     }
 
     /// Shunt admittance `Y` represented as a two-port.
     #[must_use]
-    pub fn shunt_admittance(y: C) -> Self {
+    pub const fn shunt_admittance(y: C) -> Self {
         Self::from_abcd(C::new(1.0, 0.0), C::new(0.0, 0.0), y, C::new(1.0, 0.0))
     }
 
@@ -59,9 +59,13 @@ impl TwoPort {
 
     /// Cascades this two-port with `rhs` (i.e., self followed by rhs).
     #[must_use]
-    pub fn cascade(&self, rhs: &TwoPort) -> TwoPort {
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "ABCD cascade multiplies rows by columns"
+    )]
+    pub fn cascade(&self, rhs: &Self) -> Self {
         // Matrix multiplication [[a b],[c d]] * [[a' b'],[c' d']]
-        TwoPort {
+        Self {
             a: self.a * rhs.a + self.b * rhs.c,
             b: self.a * rhs.b + self.b * rhs.d,
             c: self.c * rhs.a + self.d * rhs.c,
@@ -81,55 +85,25 @@ impl TwoPort {
         Some([[self.a * inv_c, det * inv_c], [inv_c, self.d * inv_c]])
     }
 
-    /// Converts to Y-parameters. Prefers the direct formula for `b != 0`.
-    /// Falls back to converting Z and inverting if possible, and recognizes
-    /// the ideal shunt case when `b == 0 && a≈1 && d≈1`.
+    /// Converts to admittance parameters. When B is zero the port voltages
+    /// are dependent, so no finite Y matrix describes the two-port.
     #[must_use]
     pub fn to_y(&self) -> Option<[[C; 2]; 2]> {
-        let eps = 1e-15;
-        if self.b.norm() > eps {
-            let inv_b = C::new(1.0, 0.0) / self.b;
-            let det = self.determinant();
-            return Some([[self.d * inv_b, -det * inv_b], [-inv_b, self.a * inv_b]]);
+        if self.b == C::default() {
+            return None;
         }
-
-        // Recognize pure shunt form [[1, 0], [Y, 1]]
-        if (self.a - C::new(1.0, 0.0)).norm() <= eps && (self.d - C::new(1.0, 0.0)).norm() <= eps {
-            let y = self.c;
-            return Some([[y, -y], [-y, y]]);
-        }
-
-        // Fallback: compute Z then invert if non-singular
-        if let Some(z) = self.to_z() {
-            let det = z[0][0] * z[1][1] - z[0][1] * z[1][0];
-            if det.norm() > eps {
-                let inv = [
-                    [z[1][1] / det, -z[0][1] / det],
-                    [-z[1][0] / det, z[0][0] / det],
-                ];
-                return Some(inv);
-            }
-        }
-        None
+        let inv_b = C::new(1.0, 0.0) / self.b;
+        Some([
+            [self.d * inv_b, -self.determinant() * inv_b],
+            [-inv_b, self.a * inv_b],
+        ])
     }
 
     /// Converts to S-parameters for a given real reference impedance `z0`.
     /// Returns `None` if the denominator is zero.
     #[must_use]
     pub fn to_s(&self, z0: Scalar) -> Option<SParameters> {
-        let z0c = C::new(z0, 0.0);
-        let inv_z0 = C::new(1.0 / z0, 0.0);
-        let den = self.a + self.b * inv_z0 + self.c * z0c + self.d;
-        if den.norm() == 0.0 {
-            return None;
-        }
-        let num11 = self.a + self.b * inv_z0 - self.c * z0c - self.d;
-        let num22 = -self.a + self.b * inv_z0 - self.c * z0c + self.d;
-        let s11 = num11 / den;
-        let s21 = C::new(2.0, 0.0) / den;
-        let s22 = num22 / den;
-        let s12 = C::new(2.0, 0.0) * self.determinant() / den;
-        Some(SParameters { s11, s12, s21, s22 })
+        self.to_s_unequal(z0, z0)
     }
 
     /// Constructs a `TwoPort` from Z-parameters. Requires `z21 != 0`.
@@ -172,7 +146,7 @@ impl TwoPort {
     /// Requires `s21 != 0`.
     #[must_use]
     pub fn from_s_equal(s: &SParameters, z0: Scalar) -> Option<Self> {
-        if s.s21.norm() == 0.0 {
+        if !z0.is_finite() || z0 <= 0.0 || s.s21.norm() == 0.0 {
             return None;
         }
         let one = C::new(1.0, 0.0);
@@ -190,16 +164,21 @@ impl TwoPort {
     /// Uses power-wave normalization.
     #[must_use]
     pub fn to_s_unequal(&self, z01: Scalar, z02: Scalar) -> Option<SParameters> {
-        let z01c = C::new(z01, 0.0);
-        let z02c = C::new(z02, 0.0);
-        let den = self.a + self.b / z02c + self.c * z01c + self.d;
-        if den.norm() == 0.0 {
+        if !z01.is_finite() || !z02.is_finite() || z01 <= 0.0 || z02 <= 0.0 {
             return None;
         }
-        let s11 = (self.a + self.b / z02c - self.c * z01c - self.d) / den;
-        let s22 = (-self.a + self.b / z02c - self.c * z01c + self.d) / den;
-        let s21 = C::new(2.0, 0.0) * (z01 / z02).sqrt() / den;
-        let s12 = C::new(2.0, 0.0) * (z02 / z01).sqrt() * self.determinant() / den;
+        // Normalize the ABCD chain to each port's power waves.
+        let a = self.a * z02;
+        let d = self.d * z01;
+        let c = self.c * z01 * z02;
+        let den = a + self.b + c + d;
+        if den == C::default() || !den.is_finite() {
+            return None;
+        }
+        let s11 = (a + self.b - c - d) / den;
+        let s22 = (-a + self.b - c + d) / den;
+        let s21 = 2.0 * z01.sqrt() * z02.sqrt() / den;
+        let s12 = self.determinant() * s21;
         Some(SParameters { s11, s12, s21, s22 })
     }
 
@@ -235,8 +214,8 @@ impl TwoPort {
 
     /// Cascades a sequence of two-ports from first to last. Returns identity for empty.
     #[must_use]
-    pub fn cascade_all<'a>(list: impl IntoIterator<Item = &'a TwoPort>) -> TwoPort {
-        let mut acc = TwoPort::identity();
+    pub fn cascade_all<'a>(list: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut acc = Self::identity();
         for t in list {
             acc = acc.cascade(t);
         }
@@ -250,9 +229,9 @@ impl TwoPort {
         list: impl IntoIterator<Item = &'a SParameters>,
         z0: Scalar,
     ) -> Option<SParameters> {
-        let mut acc = TwoPort::identity();
+        let mut acc = Self::identity();
         for s in list {
-            let t = TwoPort::from_s_equal(s, z0)?;
+            let t = Self::from_s_equal(s, z0)?;
             acc = acc.cascade(&t);
         }
         acc.to_s(z0)
@@ -298,11 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn abcd_to_y_for_shunt() {
+    fn through_between_unequal_ports_conserves_power() {
+        let s = TwoPort::identity().to_s_unequal(50.0, 75.0).unwrap();
+        assert_relative_eq!(s.s11.re, 0.2);
+        assert_relative_eq!(s.s22.re, -0.2);
+        assert_relative_eq!(s.s21.re, s.s12.re);
+        assert_relative_eq!(s.s11.norm_sqr() + s.s21.norm_sqr(), 1.0, epsilon = 1e-14);
+    }
+
+    #[test]
+    fn series_branch_has_finite_y_but_ideal_shunt_constrains_voltage() {
         let y = C::new(1e-3, 0.0);
-        let t = TwoPort::shunt_admittance(y);
+        assert!(TwoPort::shunt_admittance(y).to_y().is_none());
+        let t = TwoPort::series_impedance(C::new(1000.0, 0.0));
         let yparams = t.to_y().expect("convertible");
-        // For pure shunt: Y11 = Y22 = Y, Y12 = Y21 = -Y
+        // For a series impedance 1/Y: Y11 = Y22 = Y, Y12 = Y21 = -Y
         assert_relative_eq!(yparams[0][0].re, y.re, epsilon = 1e-12);
         assert_relative_eq!(yparams[1][1].re, y.re, epsilon = 1e-12);
         assert_relative_eq!(yparams[0][1].re, -y.re, epsilon = 1e-12);

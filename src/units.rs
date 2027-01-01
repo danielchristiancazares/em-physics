@@ -11,7 +11,7 @@ pub trait Unit: Copy + Clone + Default + 'static {
 
 /// Strongly typed scalar quantity tagged by a unit marker.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
 pub struct Quantity<T, U>
 where
     T: Copy,

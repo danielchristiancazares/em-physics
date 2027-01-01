@@ -5,16 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-28
+
 ### Added
-- Iterative sparse solver: BiCGSTAB with Jacobi preconditioning (feature `sparse`).
-- N-port support: Touchstone sNp import and Y-stamping for AC analysis.
-- SPICE netlist importer for linear elements (R/C/L/V/I) with AC/DC parsing.
-- IO scaffolding: VTK ASCII export and HDF5 writers (feature-gated).
-- Solver selection utilities: `SolverRecommendation` and `recommend_solver`.
+
+- Import Touchstone S matrices and linear SPICE circuits. Convert multiport parameters, check passivity and fit rational functions.
+- Use BiCGSTAB and GMRES with the `sparse` feature. This release uses nalgebra-sparse 0.10 with nalgebra 0.33.
 
 ### Changed
-- Transient engine: reuse LU factorization across time steps for speedups on fixed-topology simulations.
+
+- Transient runs now start at the specified initial conditions. The initial circuit must have a unique solution. BDF2 uses backward Euler for the first step.
+- CSV writers return an error for missing measurements. The SPICE reader rejects unsupported cards.
+- Vector fitting stops when either relative RMS error or relative pole movement reaches tolerance.
+
+### Fixed
+
+- Corrected transient history currents, parallel shorts and opens, and the DC limit for lines with shunt leakage.
+- Corrected unequal reference impedances and directional Touchstone transmission. Converting an ideal shunt to a finite Y matrix now returns `None`.
+- Bounded vector fitting decompositions and corrected GMRES iteration limits, residual checks and matrix bandwidth calculations.
+- Fixed builds with `serde`. Data types with callable current functions do not derive serialization traits.
 
 ## [0.2.0] - 2025-10-31
 ### Added

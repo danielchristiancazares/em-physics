@@ -222,13 +222,21 @@ pub trait SparseSolver {
 ///
 /// # Usage
 ///
-/// ```ignore
+/// ```rust
+///
+/// use em_physics::circuits::sparse::SparseMnaBuilder;
+/// let mut circuit=SparseMnaBuilder::new(1,1);
+/// circuit.stamp_resistor(Some(0),None,2.0);
+/// circuit.stamp_current_source(Some(0),None,1.0.into());
+/// let (matrix,rhs)=circuit.finalize();
 /// use em_physics::circuits::solver::{SparseSolver, BaselineLuSolver};
 ///
 /// let mut solver = BaselineLuSolver::new();
 /// solver.symbolic(&matrix)?;
 /// solver.numeric(&matrix)?;
 /// let solution = solver.solve(&rhs)?;
+/// assert!((solution[0].re - 2.0).abs() < 1e-10);
+/// # Ok::<(),em_physics::circuits::solver::SolverError>(())
 /// ```
 ///
 /// # When to Use
@@ -249,7 +257,7 @@ pub struct BaselineLuSolver {
 
 impl BaselineLuSolver {
     /// Creates a new baseline LU solver.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             lu: None,
             dimension: None,
@@ -276,8 +284,27 @@ impl Default for BaselineLuSolver {
     }
 }
 
+pub(super) fn validate_numeric(
+    matrix: &CscMatrix<Complex<Scalar>>,
+    dimension: usize,
+) -> Result<(), SolverError> {
+    if matrix.nrows() != dimension || matrix.ncols() != dimension {
+        return Err(SolverError::InvalidMatrix(
+            "Matrix dimensions changed since symbolic phase".into(),
+        ));
+    }
+    if matrix.values().iter().any(|v| !v.is_finite()) {
+        return Err(SolverError::InvalidMatrix(
+            "Matrix contains a nonfinite coefficient".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SparseSolver for BaselineLuSolver {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.lu = None;
+        self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
                 "Matrix must be square: {}x{}",
@@ -288,21 +315,16 @@ impl SparseSolver for BaselineLuSolver {
 
         self.dimension = Some(matrix.nrows());
         self.nnz = Some(matrix.triplet_iter().count());
-        self.lu = None; // Clear any previous factorization
-
         Ok(())
     }
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.lu = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
 
-        if matrix.nrows() != dim {
-            return Err(SolverError::InvalidMatrix(
-                "Matrix dimensions changed since symbolic phase".into(),
-            ));
-        }
+        validate_numeric(matrix, dim)?;
 
         // Convert to dense and factor
         let dense = Self::csc_to_dense(matrix);
@@ -310,12 +332,7 @@ impl SparseSolver for BaselineLuSolver {
 
         // Check for singularity using diagonal of U
         let u = lu.u();
-        let min_diag = (0..dim)
-            .map(|i| u[(i, i)].norm())
-            .min_by(|a, b| a.partial_cmp(b).unwrap())
-            .unwrap_or(0.0);
-
-        if min_diag < 1e-14 {
+        if dim == 0 || (0..dim).any(|i| !u[(i, i)].is_finite() || u[(i, i)].norm() < 1e-14) {
             return Err(SolverError::SingularMatrix);
         }
 
@@ -332,7 +349,18 @@ impl SparseSolver for BaselineLuSolver {
             .as_ref()
             .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
 
-        lu.solve(rhs).ok_or(SolverError::SingularMatrix)
+        if Some(rhs.len()) != self.dimension {
+            return Err(SolverError::InvalidMatrix(
+                "RHS length does not match matrix".into(),
+            ));
+        }
+        let solution = lu.solve(rhs).ok_or(SolverError::SingularMatrix)?;
+        if solution.iter().any(|x| !x.is_finite()) {
+            return Err(SolverError::NumericalInstability(
+                "Nonfinite LU solution".into(),
+            ));
+        }
+        Ok(solution)
     }
 
     fn solve_with_stats(
@@ -465,16 +493,16 @@ pub fn recommend_solver(
     }
 
     // Memory constraint check
-    if let Some(avail_gb) = available_memory_gb {
-        if direct_memory_gb > avail_gb * 0.5 {
-            return (
-                SolverRecommendation::Iterative,
-                format!(
-                    "Memory-constrained: direct needs {:.1}GB > {:.1}GB available. Iterative needs ~{:.1}GB",
-                    direct_memory_gb, avail_gb, iterative_memory_gb
-                ),
-            );
-        }
+    if let Some(avail_gb) = available_memory_gb
+        && direct_memory_gb > avail_gb * 0.5
+    {
+        return (
+            SolverRecommendation::Iterative,
+            format!(
+                "Memory-constrained: direct needs {:.1}GB > {:.1}GB available. Iterative needs ~{:.1}GB",
+                direct_memory_gb, avail_gb, iterative_memory_gb
+            ),
+        );
     }
 
     // Large systems: iterative required
@@ -500,7 +528,7 @@ pub fn recommend_solver(
     }
 
     // Medium range: either works
-    if n >= 1000 && n <= 10_000 {
+    if (1000..=10_000).contains(&n) {
         return (
             SolverRecommendation::Either,
             format!(
@@ -523,6 +551,31 @@ pub fn recommend_solver(
 #[cfg(test)]
 mod solver_selection_tests {
     use super::*;
+
+    #[test]
+    fn rejected_matrix_invalidates_previous_solve() {
+        use crate::circuits::iterative::{BiCGSTAB, GMRES};
+        let mut coo = nalgebra_sparse::coo::CooMatrix::new(1, 1);
+        coo.push(0, 0, Complex::new(2.0, 0.0));
+        let matrix = CscMatrix::from(&coo);
+        let wrong_shape = CscMatrix::from(&nalgebra_sparse::coo::CooMatrix::new(1, 2));
+        let solvers: Vec<Box<dyn SparseSolver>> = vec![
+            Box::new(BaselineLuSolver::new()),
+            Box::new(BiCgStabSolver::new()),
+            Box::new(BiCGSTAB::default_criteria()),
+            Box::new(GMRES::default_criteria()),
+        ];
+        for mut solver in solvers {
+            solver.symbolic(&matrix).unwrap();
+            solver.numeric(&matrix).unwrap();
+            assert!(solver.solve(&DVector::zeros(2)).is_err());
+            assert!(solver.numeric(&wrong_shape).is_err());
+            assert!(solver.solve(&DVector::zeros(1)).is_err());
+            solver.numeric(&matrix).unwrap();
+            assert!(solver.symbolic(&wrong_shape).is_err());
+            assert!(solver.solve(&DVector::zeros(1)).is_err());
+        }
+    }
 
     #[test]
     fn recommend_direct_for_small() {
@@ -571,7 +624,7 @@ pub struct BiCgStabSolver {
 
 impl BiCgStabSolver {
     /// Creates a new BiCGSTAB solver.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             a: None,
             m_inv_diag: None,
@@ -582,7 +635,7 @@ impl BiCgStabSolver {
     }
 
     /// Sets solver parameters.
-    pub fn with_params(mut self, max_iters: usize, tol: Scalar) -> Self {
+    pub const fn with_params(mut self, max_iters: usize, tol: Scalar) -> Self {
         self.max_iters = max_iters;
         self.tol = tol;
         self
@@ -643,6 +696,9 @@ impl Default for BiCgStabSolver {
 
 impl SparseSolver for BiCgStabSolver {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.a = None;
+        self.m_inv_diag = None;
+        self.n = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
                 "Matrix must be square: {}x{}",
@@ -651,20 +707,16 @@ impl SparseSolver for BiCgStabSolver {
             )));
         }
         self.n = Some(matrix.nrows());
-        self.a = None; // reset
-        self.m_inv_diag = None;
         Ok(())
     }
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
+        self.a = None;
+        self.m_inv_diag = None;
         let n = self
             .n
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
-        if matrix.nrows() != n {
-            return Err(SolverError::InvalidMatrix(
-                "Matrix dimensions changed since symbolic phase".into(),
-            ));
-        }
+        validate_numeric(matrix, n)?;
 
         // Build diagonal inverse for Jacobi preconditioner
         let mut diag = DVector::from_element(n, Complex::new(0.0, 0.0));
@@ -709,6 +761,11 @@ impl SparseSolver for BiCgStabSolver {
             .as_ref()
             .ok_or_else(|| SolverError::Other("Preconditioner not built".into()))?;
         let n = rhs.len();
+        if n != a.nrows() {
+            return Err(SolverError::InvalidMatrix(
+                "RHS length does not match matrix".into(),
+            ));
+        }
 
         // Initial guess x0 = 0
         let mut x = DVector::from_element(n, Complex::new(0.0, 0.0));

@@ -23,10 +23,22 @@ pub enum ReferenceImpedanceError {
     Empty,
     /// Raised when a reference impedance value is not finite.
     #[error("reference impedance at index {index} is not finite: {value}")]
-    NonFinite { index: usize, value: Scalar },
+    NonFinite {
+        /// Zero based port index.
+        index: usize,
+
+        /// Supplied reference impedance in ohms.
+        value: Scalar,
+    },
     /// Raised when a reference impedance value is non-positive.
     #[error("reference impedance at index {index} must be positive, got {value}")]
-    NonPositive { index: usize, value: Scalar },
+    NonPositive {
+        /// Zero based port index.
+        index: usize,
+
+        /// Supplied reference impedance in ohms.
+        value: Scalar,
+    },
 }
 
 /// Per-port reference impedances for multiport conversions.
@@ -59,13 +71,13 @@ impl ReferenceImpedance {
 
     /// Returns the number of ports covered by this reference impedance.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.values.len()
     }
 
     /// Returns true if there are no reference impedances.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
@@ -92,15 +104,28 @@ pub enum NPortError {
     EmptyNetwork,
     /// Raised when port counts do not match expectations.
     #[error("port count mismatch: expected {expected}, got {found}")]
-    PortCountMismatch { expected: usize, found: usize },
+    PortCountMismatch {
+        /// Required number of ports.
+        expected: usize,
+        /// Supplied number of ports.
+        found: usize,
+    },
     /// Raised when a matrix is not square.
     #[error("matrix must be square, got {rows}x{cols}")]
-    NonSquare { rows: usize, cols: usize },
+    NonSquare {
+        /// Matrix row count.
+        rows: usize,
+        /// Matrix column count.
+        cols: usize,
+    },
     /// Raised when a matrix dimension does not match the port count.
     #[error("matrix size {rows}x{cols} does not match port count {expected}")]
     DimensionMismatch {
+        /// Required port count.
         expected: usize,
+        /// Number of matrix rows.
         rows: usize,
+        /// Number of matrix columns.
         cols: usize,
     },
     /// Raised when a matrix is singular or ill-conditioned.
@@ -175,6 +200,7 @@ pub struct HermitianPassivityReport {
 /// Representation of an N-port network as frequency-dependent S-parameters.
 #[derive(Debug, Clone)]
 pub struct NPortNetwork {
+    /// Number of ports in each scattering matrix.
     pub port_count: usize,
     /// Reference impedance per port (real, power-wave normalization).
     pub z0: ReferenceImpedance,
@@ -345,7 +371,10 @@ impl NPortNetwork {
     }
 
     fn invert(matrix: &DMatrix<Complex<Scalar>>) -> Result<DMatrix<Complex<Scalar>>, NPortError> {
-        matrix.clone().try_inverse().ok_or(NPortError::SingularMatrix)
+        matrix
+            .clone()
+            .try_inverse()
+            .ok_or(NPortError::SingularMatrix)
     }
 
     /// Check passivity at a single frequency index.
@@ -594,25 +623,25 @@ impl NPortNetwork {
 
                 // Stamp 2x2 block:
                 // [ +yij  -yij; -yij  +yij ] between (pi,ni) rows and (pj,nj) cols
-                if let Some(pi_) = pi_idx {
-                    if let Some(pj_) = pj {
-                        mna.add_matrix_entry(pi_, pj_, yij);
-                    }
+                if let Some(pi_) = pi_idx
+                    && let Some(pj_) = pj
+                {
+                    mna.add_matrix_entry(pi_, pj_, yij);
                 }
-                if let Some(pi_) = pi_idx {
-                    if let Some(nj_) = nj {
-                        mna.add_matrix_entry(pi_, nj_, -yij);
-                    }
+                if let Some(pi_) = pi_idx
+                    && let Some(nj_) = nj
+                {
+                    mna.add_matrix_entry(pi_, nj_, -yij);
                 }
-                if let Some(ni_) = ni_idx {
-                    if let Some(pj_) = pj {
-                        mna.add_matrix_entry(ni_, pj_, -yij);
-                    }
+                if let Some(ni_) = ni_idx
+                    && let Some(pj_) = pj
+                {
+                    mna.add_matrix_entry(ni_, pj_, -yij);
                 }
-                if let Some(ni_) = ni_idx {
-                    if let Some(nj_) = nj {
-                        mna.add_matrix_entry(ni_, nj_, yij);
-                    }
+                if let Some(ni_) = ni_idx
+                    && let Some(nj_) = nj
+                {
+                    mna.add_matrix_entry(ni_, nj_, yij);
                 }
             }
         }
@@ -620,113 +649,95 @@ impl NPortNetwork {
     }
 }
 
-/// Minimal Touchstone sNp parser for common cases: `# Hz S RI R 50` or `# Hz S MA R 50`.
+/// Reads full Touchstone S matrices, one frequency per line (RI, MA or DB).
+///
+/// An option line uses Touchstone defaults for omitted tokens. Headerless
+/// input uses Hz and rectangular coordinates for compatibility.
 pub fn read_touchstone(contents: &str) -> Result<NPortNetwork, String> {
+    enum Format {
+        Rectangular,
+        Polar,
+        Decibels,
+    }
     let mut z0 = 50.0;
-    let mut format = String::from("RI"); // RI, MA, or DB
-    let mut freq_unit = String::from("Hz");
-    let mut data: Vec<(Scalar, Vec<Complex<Scalar>>)> = Vec::new();
-    let mut nports: Option<usize> = None;
-
-    for line in contents.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('!') {
-            continue;
-        }
-        if l.starts_with('#') {
-            // Example: # Hz S RI R 50
-            let tokens: Vec<_> = l[1..].split_whitespace().collect();
-            if tokens.len() >= 2 {
-                freq_unit = tokens[0].to_string();
-            }
-            if tokens.len() >= 2 { /* tokens[1] should be 'S' */ }
-            if tokens.len() >= 3 {
-                format = tokens[2].to_string();
-            }
-            if let Some(r_pos) = tokens.iter().position(|t| *t == "R") {
-                if r_pos + 1 < tokens.len() {
-                    if let Ok(v) = tokens[r_pos + 1].parse::<Scalar>() {
-                        z0 = v;
-                    }
+    let mut format = Format::Rectangular;
+    let mut scale = 1.0;
+    let mut freqs = Vec::new();
+    let mut mats: Vec<DMatrix<Complex<Scalar>>> = Vec::new();
+    let mut lines = contents
+        .lines()
+        .map(|line| line.split('!').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .peekable();
+    if let Some(header) = lines.peek().and_then(|l| l.strip_prefix('#')) {
+        let header = header.to_ascii_uppercase();
+        let mut options = header.split_whitespace();
+        scale = 1e9;
+        format = Format::Polar;
+        while let Some(token) = options.next() {
+            match token {
+                "HZ" => scale = 1.0,
+                "KHZ" => scale = 1e3,
+                "MHZ" => scale = 1e6,
+                "GHZ" => scale = 1e9,
+                "S" => {}
+                "RI" => format = Format::Rectangular,
+                "MA" => format = Format::Polar,
+                "DB" => format = Format::Decibels,
+                "R" => {
+                    z0 = options
+                        .next()
+                        .ok_or("missing reference impedance")?
+                        .parse()
+                        .map_err(|_| "invalid reference impedance")?
                 }
+                _ => return Err(format!("unsupported Touchstone option {token}")),
             }
-            continue;
         }
-
-        // Data line: f  S11  S21  S12  S22 ... order is standard Touchstone row-wise by port pairs
-        let toks: Vec<&str> = l.split_whitespace().collect();
-        if toks.is_empty() {
-            continue;
+        lines.next();
+    }
+    for line in lines {
+        let mut tokens = line.split_whitespace();
+        let frequency = tokens
+            .next()
+            .ok_or("missing frequency")?
+            .parse::<Scalar>()
+            .map_err(|_| "invalid frequency")?
+            * scale;
+        if !frequency.is_finite() || frequency < 0.0 {
+            return Err("invalid frequency".into());
         }
-        let f_parsed: Scalar = toks[0].parse().map_err(|_| "invalid frequency")?;
-        let f_hz = match freq_unit.as_str() {
-            "Hz" => f_parsed,
-            "kHz" => f_parsed * 1e3,
-            "MHz" => f_parsed * 1e6,
-            "GHz" => f_parsed * 1e9,
-            _ => f_parsed,
-        };
-
-        // Infer n from number of remaining tokens: per S-parameter we have 2 numbers
-        let param_tokens = &toks[1..];
-        if param_tokens.is_empty() {
-            continue;
-        }
-        let pairs = param_tokens.len() / 2;
-        let n = (pairs as f64).sqrt() as usize;
-        if n * n * 2 != param_tokens.len() {
-            return Err("malformed sNp row".into());
-        }
-        if nports.is_none() {
-            nports = Some(n);
-        }
-        if Some(n) != nports {
-            return Err("inconsistent port count across rows".into());
-        }
-
-        let mut vals: Vec<Complex<Scalar>> = Vec::with_capacity(n * n);
-        for k in 0..pairs {
-            let a: Scalar = param_tokens[2 * k]
-                .parse()
+        let mut values = Vec::new();
+        while let Some(first) = tokens.next() {
+            let a = first.parse::<Scalar>().map_err(|_| "invalid parameter")?;
+            let b = tokens
+                .next()
+                .ok_or("missing parameter")?
+                .parse::<Scalar>()
                 .map_err(|_| "invalid parameter")?;
-            let b: Scalar = param_tokens[2 * k + 1]
-                .parse()
-                .map_err(|_| "invalid parameter")?;
-            let c = match format.as_str() {
-                "RI" => Complex::new(a, b),
-                "MA" => {
-                    // magnitude, angle (degrees)
-                    let mag = a;
-                    let ang = b.to_radians();
-                    Complex::from_polar(mag, ang)
-                }
-                "DB" => {
-                    // dB, angle (degrees)
-                    let mag = 10f64.powf(a / 20.0);
-                    let ang = b.to_radians();
-                    Complex::from_polar(mag, ang)
-                }
-                _ => return Err("unsupported Touchstone format".into()),
+            let value = match format {
+                Format::Rectangular => Complex::new(a, b),
+                Format::Polar => Complex::from_polar(a, b.to_radians()),
+                Format::Decibels => Complex::from_polar(10f64.powf(a / 20.0), b.to_radians()),
             };
-            vals.push(c);
-        }
-        data.push((f_hz, vals));
-    }
-
-    let n = nports.ok_or_else(|| "missing data".to_string())?;
-    let mut freqs = Vec::with_capacity(data.len());
-    let mut mats = Vec::with_capacity(data.len());
-    for (f, vals) in data.into_iter() {
-        freqs.push(f);
-        let mut m = DMatrix::zeros(n, n);
-        for i in 0..n {
-            for j in 0..n {
-                m[(i, j)] = vals[i * n + j];
+            if !a.is_finite() || !value.is_finite() {
+                return Err("nonfinite parameter".into());
             }
+            values.push(value);
         }
-        mats.push(m);
+        let n = values.len().isqrt();
+        if n == 0 || n * n != values.len() || mats.first().is_some_and(|m| m.nrows() != n) {
+            return Err("malformed or inconsistent sNp row".into());
+        }
+        // Only two-port files use the legacy S11 S21 S12 S22 order.
+        mats.push(if n == 2 {
+            DMatrix::from_column_slice(n, n, &values)
+        } else {
+            DMatrix::from_row_slice(n, n, &values)
+        });
+        freqs.push(frequency);
     }
-
+    let n = mats.first().ok_or("missing data")?.nrows();
     let z0 = ReferenceImpedance::uniform(z0, n).map_err(|err| err.to_string())?;
     Ok(NPortNetwork {
         port_count: n,
@@ -846,6 +857,17 @@ mod tests {
         assert!((report.worst_frequency_hz.unwrap() - 2e9).abs() < 1e-6);
     }
 
+    #[test]
+    fn directional_two_port_preserves_forward_gain() {
+        let net = read_touchstone("# mhz s ri r 75\n1 0 0 2 0 0.1 0 0 0 ! gain").unwrap();
+        approx::assert_relative_eq!(net.frequencies[0], 1e6);
+        approx::assert_relative_eq!(net.sparams[0][(1, 0)].re, 2.0);
+        approx::assert_relative_eq!(net.sparams[0][(0, 1)].re, 0.1);
+        for bad in ["# Hz Z RI\n1 0 0", "1 NaN 0", "1", "1 0 0\n2 0"] {
+            assert!(read_touchstone(bad).is_err());
+        }
+    }
+
     /// Test Touchstone parsing with passivity check.
     #[test]
     fn test_read_touchstone_checked() {
@@ -867,7 +889,7 @@ mod tests {
         let z0 = ReferenceImpedance::new(vec![50.0, 75.0]).unwrap();
         let network = NPortNetwork {
             port_count: 2,
-            z0: z0.clone(),
+            z0,
             frequencies: vec![1e9],
             sparams: vec![DMatrix::zeros(2, 2)],
         };

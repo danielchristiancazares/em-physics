@@ -103,7 +103,7 @@ pub fn potential_from_single_layer(
     for p in points {
         let mut phi = 0.0;
         for (j, panel) in panels.iter().enumerate() {
-            phi += panel.area * green_laplace(*p, panel.centroid) * sigma[j];
+            phi = (panel.area * green_laplace(*p, panel.centroid)).mul_add(sigma[j], phi);
         }
         out.push(phi);
     }

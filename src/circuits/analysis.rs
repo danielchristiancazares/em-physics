@@ -139,13 +139,15 @@ pub fn write_ac_points_mna_node_csv<W: Write>(
     data: &[AcPointMna],
     node_index: usize,
 ) -> io::Result<()> {
+    if data.iter().any(|point| node_index >= point.voltages.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "node index outside AC sweep",
+        ));
+    }
     writeln!(w, "omega,ReV,ImV,cond_estimate,success")?;
     for p in data {
-        let v = if node_index < p.voltages.len() {
-            p.voltages[node_index]
-        } else {
-            Complex::new(0.0, 0.0)
-        };
+        let v = p.voltages[node_index];
         let cond = p.report.cond_estimate.unwrap_or(f64::NAN);
         writeln!(
             w,
@@ -156,22 +158,9 @@ pub fn write_ac_points_mna_node_csv<W: Write>(
     Ok(())
 }
 
-/// Sweeps a sparse MNA-stamped circuit across frequencies with symbolic factorization reuse.
-///
-/// This function is optimized for AC sweeps where the circuit structure remains constant
-/// but component values change with frequency (capacitors, inductors). The key optimization
-/// is that the symbolic analysis (sparsity pattern, ordering) is performed once and reused
-/// across all frequencies, significantly reducing computation time.
-///
-/// # Performance
-///
-/// For an AC sweep with N frequencies and M nodes:
-/// - **Dense solver**: O(N × M³) - full factorization per frequency
-/// - **Sparse solver without reuse**: O(N × (symbolic + numeric))
-/// - **Sparse solver with reuse** (this function): O(symbolic + N × numeric)
-///
-/// For typical circuit matrices, numeric factorization is much faster than symbolic
-/// analysis, making this approach 2-10× faster than without reuse.
+/// Sweeps a circuit with a fixed number of nodes and voltage sources.
+/// The builder collects sparse entries. The default solver converts each
+/// matrix to dense storage for LU factorization.
 ///
 /// # Arguments
 ///
@@ -187,11 +176,13 @@ pub fn write_ac_points_mna_node_csv<W: Write>(
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust
 /// use em_physics::circuits::analysis::ac_sweep_sparse_mna;
 /// use em_physics::circuits::stamp::AcContext;
 ///
-/// let omegas = (0..=1000).map(|i| 2.0 * PI * 10_f64.powi(i as i32 / 250));
+/// use num_complex::Complex;
+/// use std::f64::consts::TAU;
+/// let omegas = (0..=40).map(|i| TAU * 10_f64.powf(i as f64 / 10.0));
 /// let results = ac_sweep_sparse_mna(3, 20, omegas, |omega, mna| {
 ///     let ctx = AcContext { omega };
 ///     mna.stamp_voltage_source(Some(0), None, Complex::new(1.0, 0.0));
@@ -199,6 +190,7 @@ pub fn write_ac_points_mna_node_csv<W: Write>(
 ///     mna.stamp_capacitor(Some(1), Some(2), 1e-6, ctx);
 ///     mna.stamp_resistor(Some(2), None, 1000.0);
 /// });
+/// assert!(results.iter().all(|point| point.report.success));
 /// ```
 ///
 /// # References
@@ -311,7 +303,7 @@ where
                         report: SolveReport {
                             success: true,
                             cond_estimate: stats.condition_estimate,
-                            notes: if stats.condition_estimate.map_or(false, |c| c > 1e12) {
+                            notes: if stats.condition_estimate.is_some_and(|c| c > 1e12) {
                                 vec![format!(
                                     "Ill-conditioned matrix (cond ≈ {:.2e})",
                                     stats.condition_estimate.unwrap()

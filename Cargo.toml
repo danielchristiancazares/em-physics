@@ -1,18 +1,23 @@
 [package]
 name = "em-physics"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-authors = ["Daniel <daniel@example.com>"]
-description = "Research-grade electromagnetism and circuit analysis toolkit for Rust."
+authors = ["Daniel Cazares"]
+description = "AC and transient circuit analysis, multiport networks, and electromagnetic field calculations."
 license = "MIT OR Apache-2.0"
-repository = "https://example.com/em-physics"
+documentation = "https://docs.rs/em-physics"
 keywords = ["electromagnetism", "circuit-analysis", "simulation", "physics"]
 categories = ["science", "mathematics", "simulation"]
 readme = "README.md"
 
+exclude = ["/AGENTS.md", "/CLAUDE.md", "/docs", "/.github", "/src/io", "/rust-toolchain.toml"]
+
+[[bench]]
+name = "network_impedance"
+harness = false
+
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std"]
@@ -22,14 +27,13 @@ sparse = ["dep:nalgebra-sparse"]
 
 [dependencies]
 nalgebra = { version = "0.33", features = ["std"] }
-num-traits = "0.2"
 thiserror = "1.0"
 serde = { version = "1.0", optional = true, features = ["derive"] }
-approx = "0.5"
 num-complex = "0.4"
-nalgebra-sparse = { version = "0.9", optional = true }
+nalgebra-sparse = { version = "0.10", optional = true }
 
 [dev-dependencies]
+approx = "0.5"
 criterion = "0.5"
 bevy = { version = "0.13", default-features = false, features = [
     "bevy_asset",
@@ -37,6 +41,7 @@ bevy = { version = "0.13", default-features = false, features = [
     "bevy_render",
     "bevy_sprite",
     "bevy_text",
+    "default_font",
     "bevy_ui",
     "bevy_winit",
     "bevy_scene",

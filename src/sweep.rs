@@ -13,7 +13,7 @@ pub fn linspace(start: Scalar, stop: Scalar, n: usize) -> Vec<Scalar> {
         1 => vec![start],
         _ => {
             let step = (stop - start) / (n as Scalar - 1.0);
-            (0..n).map(|i| start + step * i as Scalar).collect()
+            (0..n).map(|i| step.mul_add(i as Scalar, start)).collect()
         }
     }
 }
@@ -31,7 +31,7 @@ pub fn logspace_hz(start_hz: Scalar, stop_hz: Scalar, n: usize) -> Vec<Scalar> {
             let log_stop = stop_hz.log10();
             let step = (log_stop - log_start) / (n as Scalar - 1.0);
             (0..n)
-                .map(|i| 10f64.powf(log_start + step * i as Scalar))
+                .map(|i| 10f64.powf(step.mul_add(i as Scalar, log_start)))
                 .collect()
         }
     }
@@ -57,12 +57,12 @@ pub fn angular_freq_logspace(f_start_hz: Scalar, f_stop_hz: Scalar, n: usize) ->
 
 /// Applies `f` to each angular frequency and collects results.
 #[must_use]
-pub fn sweep_map<I, F, T>(omegas: I, mut f: F) -> Vec<T>
+pub fn sweep_map<I, F, T>(omegas: I, f: F) -> Vec<T>
 where
     I: IntoIterator<Item = Scalar>,
     F: FnMut(Scalar) -> T,
 {
-    omegas.into_iter().map(|w| f(w)).collect()
+    omegas.into_iter().map(f).collect()
 }
 
 /// Magnitude of complex sequence.
