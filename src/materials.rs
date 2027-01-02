@@ -38,9 +38,20 @@ impl MaterialProperties {
     /// Complex response using ε_c(ω) = ε - jσ/ω and μ_c = μ (non-magnetic lossless).
     #[must_use]
     pub fn response(&self, omega: Scalar) -> MaterialResponse {
-        let j = Complex::new(0.0, 1.0);
-        let eps_c = Complex::new(self.permittivity, 0.0) - j * (self.conductivity / omega);
         let mu_c = Complex::new(self.permeability, 0.0);
+        let eps_c = if omega.abs() < Scalar::EPSILON {
+            if self.conductivity == 0.0 {
+                Complex::new(self.permittivity, 0.0)
+            } else {
+                Complex::new(
+                    self.permittivity,
+                    -self.conductivity.signum() * Scalar::INFINITY,
+                )
+            }
+        } else {
+            let j = Complex::new(0.0, 1.0);
+            Complex::new(self.permittivity, 0.0) - j * (self.conductivity / omega)
+        };
         MaterialResponse {
             epsilon: eps_c,
             mu: mu_c,
@@ -157,5 +168,24 @@ mod tests {
             printed.ends_with('Ω'),
             "expected impedance string to include ohm symbol, got {printed}"
         );
+    }
+
+    #[test]
+    fn dc_response_of_lossless_material_is_finite() {
+        let response = MaterialProperties::vacuum().response(0.0);
+        assert_relative_eq!(response.epsilon.re, crate::constants::VACUUM_PERMITTIVITY);
+        assert_relative_eq!(response.epsilon.im, 0.0);
+    }
+
+    #[test]
+    fn dc_response_of_lossy_material_is_not_nan() {
+        let material = MaterialProperties {
+            permittivity: crate::constants::VACUUM_PERMITTIVITY,
+            permeability: crate::constants::VACUUM_PERMEABILITY,
+            conductivity: 1.0,
+        };
+        let response = material.response(0.0);
+        assert!(!response.epsilon.re.is_nan());
+        assert!(!response.epsilon.im.is_nan());
     }
 }

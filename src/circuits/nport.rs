@@ -600,10 +600,6 @@ impl NPortNetwork {
                 found: ports.len(),
             });
         }
-        if ctx.omega == 0.0 {
-            return Ok(());
-        }
-
         let freq_hz = ctx.omega / (2.0 * std::f64::consts::PI);
         let s = self.s_at(freq_hz)?;
         let y = self.s_to_y(s)?;
@@ -940,6 +936,28 @@ mod tests {
     }
 
     /// Test empty network edge case.
+    #[test]
+    fn dc_stamp_uses_nearest_s_parameters() {
+        let network = NPortNetwork {
+            port_count: 1,
+            z0: uniform_z0(1),
+            frequencies: vec![1e9],
+            sparams: vec![DMatrix::zeros(1, 1)],
+        };
+        let mut mna = crate::circuits::stamp::MnaBuilder::new(1);
+        network
+            .stamp_into_mna(
+                crate::circuits::stamp::AcContext::dc(),
+                &[(Some(0), None)],
+                &mut mna,
+            )
+            .unwrap();
+        mna.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        // Matched 50 ohm load: 1 A produces 50 V.
+        let x = mna.solve().expect("DC n-port stamp");
+        assert_relative_eq!(x[0].re, 50.0, epsilon = 1e-9);
+    }
+
     #[test]
     fn test_passivity_empty_network() {
         let network = NPortNetwork {

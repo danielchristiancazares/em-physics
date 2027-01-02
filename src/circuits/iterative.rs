@@ -26,8 +26,11 @@ use nalgebra_sparse::CscMatrix;
 use num_complex::Complex;
 use std::cell::Cell;
 
+use super::preconditioner::{Preconditioner, default_preconditioner};
 use super::solver::{SolverError, SolverStats, SparseSolver, validate_numeric};
 use crate::math::Scalar;
+
+pub use super::preconditioner::{IdentityPreconditioner, Ilu0Preconditioner, JacobiPreconditioner};
 
 /// Convergence criteria for iterative solvers.
 #[derive(Debug, Clone, Copy)]
@@ -78,224 +81,23 @@ fn complex_dot(x: &DVector<Complex<Scalar>>, y: &DVector<Complex<Scalar>>) -> Co
     x.iter().zip(y.iter()).map(|(xi, yi)| xi.conj() * yi).sum()
 }
 
-/// Incomplete LU factorization with zero fill-in: ILU(0).
-///
-/// ILU(0) computes an approximate factorization M ≈ A where M = LU and L, U
-/// have the same sparsity pattern as the lower and upper triangular parts of A.
-/// No additional fill-in is allowed during factorization.
-///
-/// This preconditioner is essential for making iterative solvers (BiCGSTAB, GMRES)
-/// converge efficiently on poorly-conditioned circuit matrices.
-///
-/// # Algorithm
-///
-/// Based on Saad (2003), performs incomplete Gaussian elimination:
-/// ```text
-/// for k = 0 to n-1:
-///     for i > k where a_{i,k} exists:
-///         a_{i,k} = a_{i,k} / a_{k,k}
-///         for j > k where a_{k,j} AND a_{i,j} both exist:
-///             a_{i,j} = a_{i,j} - a_{i,k} * a_{k,j}
-/// ```
-///
-/// # Complexity
-///
-/// - **Memory**: O(nnz) - same as original matrix
-/// - **Factorization**: O(nnz²/n) typically for circuit matrices
-/// - **Triangular solve**: O(nnz) per application
-///
-/// # References
-///
-/// - Saad (2003). "Iterative Methods for Sparse Linear Systems", Section 10.3.
-/// - Meijerink & van der Vorst (1977). "An Iterative Solution Method for Linear
-///   Systems of which the Coefficient Matrix is a Symmetric M-Matrix".
-///   Mathematics of Computation 31(137), 148-162.
-#[derive(Clone)]
-pub struct Ilu0Preconditioner {
-    /// Lower triangular factor L (stored as CSC, diagonal is unit).
-    l: Option<CscMatrix<Complex<Scalar>>>,
-    /// Upper triangular factor U (stored as CSC, includes diagonal).
-    u: Option<CscMatrix<Complex<Scalar>>>,
-    /// Matrix dimension.
-    n: usize,
+fn apply_preconditioner(
+    preconditioner: &dyn Preconditioner,
+    r: &DVector<Complex<Scalar>>,
+) -> Result<DVector<Complex<Scalar>>, SolverError> {
+    preconditioner.apply(r)
 }
 
-impl Ilu0Preconditioner {
-    /// Creates a new ILU(0) preconditioner (unfactored).
-    pub const fn new() -> Self {
-        Self {
-            l: None,
-            u: None,
-            n: 0,
-        }
+/// Chooses a BiCGSTAB shadow residual that is unlikely to be orthogonal to A p.
+fn shadow_residual(r: &DVector<Complex<Scalar>>) -> DVector<Complex<Scalar>> {
+    let mut r_tilde = r.clone();
+    for (i, value) in r_tilde.iter_mut().enumerate() {
+        *value += Complex::new(1.0, 0.25 * ((i % 5) as Scalar + 1.0));
     }
-
-    /// Computes ILU(0) factorization of the given matrix.
-    ///
-    /// # Arguments
-    ///
-    /// * `matrix` - System matrix A (CSC format)
-    ///
-    /// # Returns
-    ///
-    /// Success or error if factorization encounters near-zero pivot.
-    pub fn factorize(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
-        let n = matrix.nrows();
-        if n != matrix.ncols() {
-            return Err(SolverError::InvalidMatrix("Matrix must be square".into()));
-        }
-
-        self.n = n;
-
-        // Convert to dense for ILU(0) computation (TODO: optimize with sparse-only algorithm)
-        // For now, use dense algorithm and extract sparse L,U
-        let mut a = DVector::zeros(n * n);
-        for (row, col, &val) in matrix.triplet_iter() {
-            a[row * n + col] = val;
-        }
-
-        // ILU(0) factorization in-place
-        for k in 0..n {
-            let pivot = a[k * n + k];
-            if pivot.norm() < 1e-30 {
-                return Err(SolverError::SingularMatrix);
-            }
-
-            // Process column k below diagonal
-            for i in (k + 1)..n {
-                // Check if position (i,k) exists in original sparsity
-                let has_entry = matrix.triplet_iter().any(|(r, c, _)| r == i && c == k);
-                if has_entry {
-                    a[i * n + k] /= pivot;
-                    let multiplier = a[i * n + k];
-
-                    // Update row i
-                    for j in (k + 1)..n {
-                        // Only update if both (k,j) and (i,j) exist in original
-                        let has_kj = matrix.triplet_iter().any(|(r, c, _)| r == k && c == j);
-                        let has_ij = matrix.triplet_iter().any(|(r, c, _)| r == i && c == j);
-
-                        if has_kj && has_ij {
-                            let a_kj = a[k * n + j];
-                            a[i * n + j] -= multiplier * a_kj;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Extract L and U as sparse matrices
-        let mut l_coo = nalgebra_sparse::coo::CooMatrix::new(n, n);
-        let mut u_coo = nalgebra_sparse::coo::CooMatrix::new(n, n);
-
-        for i in 0..n {
-            // L: unit diagonal + strict lower triangle
-            l_coo.push(i, i, Complex::new(1.0, 0.0));
-            for j in 0..i {
-                let val = a[i * n + j];
-                if val.norm() > 1e-30 {
-                    l_coo.push(i, j, val);
-                }
-            }
-
-            // U: diagonal + strict upper triangle
-            for j in i..n {
-                let val = a[i * n + j];
-                if val.norm() > 1e-30 {
-                    u_coo.push(i, j, val);
-                }
-            }
-        }
-
-        self.l = Some(CscMatrix::from(&l_coo));
-        self.u = Some(CscMatrix::from(&u_coo));
-
-        Ok(())
-    }
-
-    /// Solves Lz = r for z (forward substitution).
-    fn solve_l(
-        &self,
-        r: &DVector<Complex<Scalar>>,
-    ) -> Result<DVector<Complex<Scalar>>, SolverError> {
-        let l = self
-            .l
-            .as_ref()
-            .ok_or_else(|| SolverError::Other("Must call factorize() first".into()))?;
-
-        let mut z = r.clone();
-
-        // Forward substitution: L is unit lower triangular
-        for i in 0..self.n {
-            for (row, col, &val) in l.triplet_iter() {
-                if row == i && col < i {
-                    let z_col = z[col];
-                    z[i] -= val * z_col;
-                }
-            }
-            // L has unit diagonal, so no division needed
-        }
-
-        Ok(z)
-    }
-
-    /// Solves Uz = r for z (backward substitution).
-    fn solve_u(
-        &self,
-        r: &DVector<Complex<Scalar>>,
-    ) -> Result<DVector<Complex<Scalar>>, SolverError> {
-        let u = self
-            .u
-            .as_ref()
-            .ok_or_else(|| SolverError::Other("Must call factorize() first".into()))?;
-
-        let mut z = r.clone();
-
-        // Backward substitution: U is upper triangular
-        for i in (0..self.n).rev() {
-            // Get diagonal element
-            let mut diag = Complex::new(0.0, 0.0);
-            for (row, col, &val) in u.triplet_iter() {
-                if row == i && col == i {
-                    diag = val;
-                } else if row == i && col > i {
-                    let z_col = z[col];
-                    z[i] -= val * z_col;
-                }
-            }
-
-            if diag.norm() < 1e-30 {
-                return Err(SolverError::SingularMatrix);
-            }
-
-            z[i] /= diag;
-        }
-
-        Ok(z)
-    }
-
-    /// Applies preconditioner: solves Mz = r where M = LU.
-    ///
-    /// This is equivalent to solving LUz = r via:
-    /// 1. Solve Ly = r (forward substitution)
-    /// 2. Solve Uz = y (backward substitution)
-    pub fn apply(
-        &self,
-        r: &DVector<Complex<Scalar>>,
-    ) -> Result<DVector<Complex<Scalar>>, SolverError> {
-        let y = self.solve_l(r)?;
-        self.solve_u(&y)
-    }
-
-    /// Returns true if the preconditioner has been factored.
-    pub const fn is_factored(&self) -> bool {
-        self.l.is_some() && self.u.is_some()
-    }
-}
-
-impl Default for Ilu0Preconditioner {
-    fn default() -> Self {
-        Self::new()
+    if complex_dot(&r_tilde, r).norm() < 1e-30 {
+        r.clone()
+    } else {
+        r_tilde
     }
 }
 
@@ -304,6 +106,10 @@ impl Default for Ilu0Preconditioner {
 /// BiCGSTAB is a Krylov subspace method that combines Bi-CG with stabilization to handle
 /// irregular convergence. It's particularly effective for circuit simulation matrices
 /// arising from Modified Nodal Analysis.
+///
+/// The default implementation uses left ILU(0) preconditioning, with Jacobi fallback,
+/// and a dense shadow residual so voltage-source MNA systems do not break down on the
+/// first iteration.
 ///
 /// # Algorithm
 ///
@@ -346,6 +152,8 @@ pub struct BiCGSTAB {
     criteria: ConvergenceCriteria,
     /// Cached system matrix.
     matrix: Option<CscMatrix<Complex<Scalar>>>,
+    /// Left preconditioner built during the numeric phase.
+    preconditioner: Option<Box<dyn Preconditioner + Send + Sync>>,
     /// Matrix dimension.
     dimension: Option<usize>,
     /// Number of nonzeros.
@@ -362,6 +170,7 @@ impl BiCGSTAB {
         Self {
             criteria,
             matrix: None,
+            preconditioner: None,
             dimension: None,
             nnz: None,
             last_iterations: Cell::new(None),
@@ -374,13 +183,11 @@ impl BiCGSTAB {
         Self::new(ConvergenceCriteria::default())
     }
 
-    /// Solves Ax = b using BiCGSTAB without preconditioning.
-    ///
-    /// This is the core algorithm implementation. For production use with
-    /// large systems, apply ILU preconditioning first.
-    fn solve_unpreconditioned(
+    /// Solves Ax = b using left-preconditioned BiCGSTAB.
+    fn solve_preconditioned(
         &self,
         matrix: &CscMatrix<Complex<Scalar>>,
+        preconditioner: &dyn Preconditioner,
         rhs: &DVector<Complex<Scalar>>,
         x0: Option<&DVector<Complex<Scalar>>>,
     ) -> Result<DVector<Complex<Scalar>>, SolverError> {
@@ -403,8 +210,8 @@ impl BiCGSTAB {
             return Ok(x);
         }
 
-        // Shadow residual r̃ (arbitrary, typically r̃ = r₀)
-        let r_tilde = r.clone();
+        // Shadow residual. r0 is a poor choice for MNA systems with voltage sources.
+        let r_tilde = shadow_residual(&r);
 
         // Initialize
         let mut rho = Complex::new(1.0, 0.0);
@@ -432,8 +239,9 @@ impl BiCGSTAB {
             let temp = &p - v.map(|vi| vi * omega);
             p = &r + temp.map(|ti| ti * beta);
 
-            // vᵢ = Apᵢ
-            v = matvec(matrix, &p);
+            // y = M^{-1} p, vᵢ = A y
+            let y = apply_preconditioner(preconditioner, &p)?;
+            v = matvec(matrix, &y);
 
             // α = ρᵢ/⟨r̃, vᵢ⟩
             let rtilde_v = complex_dot(&r_tilde, &v);
@@ -450,14 +258,15 @@ impl BiCGSTAB {
             // Check for early convergence at intermediate step
             let s_norm = s.norm();
             if self.criteria.is_converged(s_norm, rhs_norm) {
-                x = &x + p.map(|pi| pi * alpha);
+                x = &x + y.map(|yi| yi * alpha);
                 self.last_iterations.set(Some(iter + 1));
                 self.last_residual.set(Some(s_norm));
                 return Ok(x);
             }
 
-            // t = As
-            let t = matvec(matrix, &s);
+            // z = M^{-1} s, t = A z
+            let z = apply_preconditioner(preconditioner, &s)?;
+            let t = matvec(matrix, &z);
 
             // ωᵢ = ⟨t,s⟩/⟨t,t⟩
             let t_s = complex_dot(&t, &s);
@@ -470,8 +279,8 @@ impl BiCGSTAB {
             }
             omega = t_s / t_t;
 
-            // xᵢ = xᵢ₋₁ + αpᵢ + ωᵢs
-            x = &x + p.map(|pi| pi * alpha) + s.map(|si| si * omega);
+            // xᵢ = xᵢ₋₁ + α y + ωᵢ z
+            x = &x + y.map(|yi| yi * alpha) + z.map(|zi| zi * omega);
 
             // rᵢ = s - ωᵢt
             r = s - t.map(|ti| ti * omega);
@@ -506,6 +315,7 @@ impl BiCGSTAB {
 impl SparseSolver for BiCGSTAB {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.matrix = None;
+        self.preconditioner = None;
         self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -522,13 +332,14 @@ impl SparseSolver for BiCGSTAB {
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.matrix = None;
+        self.preconditioner = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
 
         validate_numeric(matrix, dim)?;
 
-        // Store matrix for solve phase
+        self.preconditioner = Some(default_preconditioner(matrix)?);
         self.matrix = Some(matrix.clone());
 
         Ok(())
@@ -542,6 +353,10 @@ impl SparseSolver for BiCGSTAB {
             .matrix
             .as_ref()
             .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
+        let preconditioner = self
+            .preconditioner
+            .as_ref()
+            .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
 
         if rhs.len() != matrix.nrows() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -550,8 +365,13 @@ impl SparseSolver for BiCGSTAB {
                 matrix.nrows()
             )));
         }
+        if rhs.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::InvalidMatrix(
+                "RHS contains a nonfinite value".into(),
+            ));
+        }
 
-        self.solve_unpreconditioned(matrix, rhs, None)
+        self.solve_preconditioned(matrix, preconditioner.as_ref(), rhs, None)
     }
 
     fn solve_with_stats(
@@ -596,7 +416,7 @@ impl SparseSolver for BiCGSTAB {
     }
 
     fn is_ready(&self) -> bool {
-        self.matrix.is_some()
+        self.matrix.is_some() && self.preconditioner.is_some()
     }
 }
 
@@ -605,6 +425,9 @@ impl SparseSolver for BiCGSTAB {
 /// GMRES builds an orthonormal Krylov subspace basis using Arnoldi iteration and
 /// solves a least-squares problem to minimize the residual norm. The restart parameter
 /// limits memory usage by restarting the iteration after `m` steps.
+///
+/// The default implementation uses left ILU(0) preconditioning, with Jacobi fallback,
+/// and a second modified Gram-Schmidt pass to limit loss of orthogonality.
 ///
 /// # Algorithm
 ///
@@ -636,6 +459,8 @@ pub struct GMRES {
     restart: usize,
     /// Cached system matrix.
     matrix: Option<CscMatrix<Complex<Scalar>>>,
+    /// Left preconditioner built during the numeric phase.
+    preconditioner: Option<Box<dyn Preconditioner + Send + Sync>>,
     /// Matrix dimension.
     dimension: Option<usize>,
     /// Number of nonzeros.
@@ -658,6 +483,7 @@ impl GMRES {
             criteria,
             restart: restart.max(1),
             matrix: None,
+            preconditioner: None,
             dimension: None,
             nnz: None,
             last_iterations: Cell::new(None),
@@ -700,10 +526,19 @@ impl GMRES {
         }
     }
 
+    fn preconditioned_matvec(
+        matrix: &CscMatrix<Complex<Scalar>>,
+        preconditioner: &dyn Preconditioner,
+        x: &DVector<Complex<Scalar>>,
+    ) -> Result<DVector<Complex<Scalar>>, SolverError> {
+        apply_preconditioner(preconditioner, &matvec(matrix, x))
+    }
+
     /// One cycle of GMRES(m) without restart.
     fn gmres_cycle(
         &self,
         matrix: &CscMatrix<Complex<Scalar>>,
+        preconditioner: &dyn Preconditioner,
         residual: &DVector<Complex<Scalar>>,
         x: &mut DVector<Complex<Scalar>>,
         m: usize,
@@ -728,14 +563,17 @@ impl GMRES {
 
         // Arnoldi iteration
         for i in 0..m {
-            // w = Av_i
-            let mut w = matvec(matrix, &v_basis[i]);
+            // w = M^{-1} A v_i
+            let mut w = Self::preconditioned_matvec(matrix, preconditioner, &v_basis[i])?;
 
-            // Modified Gram-Schmidt orthogonalization
+            // Modified Gram-Schmidt orthogonalization with a second pass
             let mut h_col = DVector::zeros(i + 2);
-            for j in 0..=i {
-                h_col[j] = complex_dot(&v_basis[j], &w);
-                w = &w - v_basis[j].map(|vj| vj * h_col[j]);
+            for _pass in 0..2 {
+                for j in 0..=i {
+                    let hij = complex_dot(&v_basis[j], &w);
+                    h_col[j] += hij;
+                    w = &w - v_basis[j].map(|vj| vj * hij);
+                }
             }
 
             h_col[i + 1] = Complex::new(w.norm(), 0.0);
@@ -796,6 +634,7 @@ impl GMRES {
     fn solve_gmres(
         &self,
         matrix: &CscMatrix<Complex<Scalar>>,
+        preconditioner: &dyn Preconditioner,
         rhs: &DVector<Complex<Scalar>>,
         x0: Option<&DVector<Complex<Scalar>>>,
     ) -> Result<DVector<Complex<Scalar>>, SolverError> {
@@ -807,8 +646,8 @@ impl GMRES {
         loop {
             // The projected residual can underestimate the error after loss
             // of orthogonality. Verify with the original system on each restart.
-            let residual = rhs - matvec(matrix, &x);
-            let norm = residual.norm();
+            let true_residual = rhs - matvec(matrix, &x);
+            let norm = true_residual.norm();
             self.last_iterations.set(Some(iterations));
             self.last_residual.set(Some(norm));
             if !norm.is_finite() {
@@ -826,8 +665,13 @@ impl GMRES {
                     residual_norm: norm,
                 });
             }
+            let residual = apply_preconditioner(preconditioner, &true_residual)?;
+            if residual.norm() == 0.0 {
+                return Ok(x);
+            }
             let m = self.restart.min(n).min(remaining);
-            iterations += self.gmres_cycle(matrix, &residual, &mut x, m, rhs_norm)?;
+            iterations +=
+                self.gmres_cycle(matrix, preconditioner, &residual, &mut x, m, rhs_norm)?;
         }
     }
 }
@@ -835,6 +679,7 @@ impl GMRES {
 impl SparseSolver for GMRES {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.matrix = None;
+        self.preconditioner = None;
         self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -851,12 +696,14 @@ impl SparseSolver for GMRES {
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.matrix = None;
+        self.preconditioner = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
 
         validate_numeric(matrix, dim)?;
 
+        self.preconditioner = Some(default_preconditioner(matrix)?);
         self.matrix = Some(matrix.clone());
         Ok(())
     }
@@ -869,6 +716,10 @@ impl SparseSolver for GMRES {
             .matrix
             .as_ref()
             .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
+        let preconditioner = self
+            .preconditioner
+            .as_ref()
+            .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
 
         if rhs.len() != matrix.nrows() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -877,8 +728,13 @@ impl SparseSolver for GMRES {
                 matrix.nrows()
             )));
         }
+        if rhs.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::InvalidMatrix(
+                "RHS contains a nonfinite value".into(),
+            ));
+        }
 
-        self.solve_gmres(matrix, rhs, None)
+        self.solve_gmres(matrix, preconditioner.as_ref(), rhs, None)
     }
 
     fn solve_with_stats(
@@ -926,13 +782,14 @@ impl SparseSolver for GMRES {
     }
 
     fn is_ready(&self) -> bool {
-        self.matrix.is_some()
+        self.matrix.is_some() && self.preconditioner.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuits::sparse::SparseMnaBuilder;
     use approx::assert_relative_eq;
 
     #[test]
@@ -1027,6 +884,22 @@ mod tests {
             "Took {} iterations",
             stats.iterations.unwrap()
         );
+    }
+
+    #[test]
+    fn bicgstab_solves_mna_voltage_divider() {
+        let mut mna = SparseMnaBuilder::new(2, 20);
+        mna.stamp_voltage_source(Some(0), None, Complex::new(10.0, 0.0));
+        mna.stamp_resistor(Some(0), Some(1), 1000.0);
+        mna.stamp_resistor(Some(1), None, 2000.0);
+        let (matrix, rhs) = mna.finalize();
+
+        let mut solver = BiCGSTAB::default_criteria();
+        solver.symbolic(&matrix).unwrap();
+        solver.numeric(&matrix).unwrap();
+        let solution = solver.solve(&rhs).unwrap();
+        assert_relative_eq!(solution[0].re, 10.0, epsilon = 1e-8);
+        assert_relative_eq!(solution[1].re, 10.0 * 2000.0 / 3000.0, epsilon = 1e-8);
     }
 
     #[test]
@@ -1152,7 +1025,7 @@ mod tests {
 
     #[test]
     fn ilu0_simple_factorization() {
-        // 3x3 tridiagonal system
+        // 3x3 tridiagonal system. ILU(0) is exact for this pattern.
         let mut coo = nalgebra_sparse::coo::CooMatrix::new(3, 3);
         coo.push(0, 0, Complex::new(2.0, 0.0));
         coo.push(0, 1, Complex::new(-1.0, 0.0));
@@ -1168,7 +1041,6 @@ mod tests {
 
         assert!(precond.is_factored());
 
-        // Test preconditioner application
         let r = DVector::from_vec(vec![
             Complex::new(1.0, 0.0),
             Complex::new(2.0, 0.0),
@@ -1176,10 +1048,22 @@ mod tests {
         ]);
 
         let z = precond.apply(&r).unwrap();
+        let residual = matvec(&matrix, &z) - &r;
+        assert!(residual.norm() < 1e-12, "ILU residual {}", residual.norm());
+    }
 
-        // Verify z exists and has reasonable values
-        assert_eq!(z.len(), 3);
-        assert!(z[0].norm() > 1e-10);
+    #[test]
+    fn ilu0_factors_mna_with_voltage_source() {
+        let mut mna = SparseMnaBuilder::new(2, 20);
+        mna.stamp_voltage_source(Some(0), None, Complex::new(10.0, 0.0));
+        mna.stamp_resistor(Some(0), Some(1), 1000.0);
+        mna.stamp_resistor(Some(1), None, 2000.0);
+        let (matrix, rhs) = mna.finalize();
+
+        let mut precond = Ilu0Preconditioner::new();
+        precond.factorize(&matrix).unwrap();
+        let z = precond.apply(&rhs).unwrap();
+        assert!(z.iter().all(|v| v.re.is_finite() && v.im.is_finite()));
     }
 
     #[test]
@@ -1204,26 +1088,18 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
 
-        // Solve without preconditioning
-        let mut solver_noprecond = BiCGSTAB::default_criteria();
-        solver_noprecond.symbolic(&matrix).unwrap();
-        solver_noprecond.numeric(&matrix).unwrap();
-        let (_sol1, stats1) = solver_noprecond.solve_with_stats(&rhs).unwrap();
+        let mut solver = BiCGSTAB::default_criteria();
+        solver.symbolic(&matrix).unwrap();
+        solver.numeric(&matrix).unwrap();
+        let (_sol1, stats1) = solver.solve_with_stats(&rhs).unwrap();
 
-        // Note: Current implementation doesn't use preconditioner yet
-        // This test validates ILU(0) factorizes without errors
         let mut precond = Ilu0Preconditioner::new();
         precond.factorize(&matrix).unwrap();
-
-        // Verify preconditioner is factored
         assert!(precond.is_factored());
 
-        // Verify we can apply it
         let test_vec = DVector::from_vec(vec![Complex::new(1.0, 0.0); 5]);
         let result = precond.apply(&test_vec);
         assert!(result.is_ok());
-
-        // Stats should show successful solve
         assert!(stats1.success);
     }
 }

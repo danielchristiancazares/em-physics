@@ -8,7 +8,8 @@ use num_complex::Complex;
 
 use crate::math::Scalar;
 
-use super::solver::{BaselineLuSolver, SparseSolver};
+use super::solver::SparseSolver;
+use super::sparse_lu::SparseLuSolver;
 use super::stamp::{AcContext, SolveReport};
 
 /// Node index type: None represents ground, Some(i) is the i-th node.
@@ -374,7 +375,7 @@ impl SparseMnaBuilder {
     pub fn solve(&self) -> Option<DVector<Complex<Scalar>>> {
         let (matrix, rhs) = self.clone().finalize();
 
-        let mut solver = BaselineLuSolver::new();
+        let mut solver = SparseLuSolver::new();
         solver.symbolic(&matrix).ok()?;
         solver.numeric(&matrix).ok()?;
         solver.solve(&rhs).ok()
@@ -421,13 +422,13 @@ impl SparseMnaBuilder {
                     row_norm += val.norm();
                 }
             }
-            if row_norm <= 1e-14 {
+            if row_norm == 0.0 {
                 report.floating_nodes.push(i);
             }
         }
 
-        // Solve using baseline solver
-        let mut solver = BaselineLuSolver::new();
+        // Sparse LU keeps fill-in instead of converting the system to dense storage.
+        let mut solver = SparseLuSolver::new();
 
         if let Err(e) = solver.symbolic(&matrix) {
             report.success = false;

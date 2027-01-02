@@ -25,6 +25,7 @@ use nalgebra_sparse::CscMatrix;
 use num_complex::Complex;
 use std::time::Duration;
 
+use super::preconditioner::{Preconditioner, default_preconditioner};
 use crate::math::Scalar;
 
 /// Error types for sparse solvers.
@@ -301,6 +302,8 @@ pub(super) fn validate_numeric(
     Ok(())
 }
 
+pub(crate) use super::linsolve::{dense_lu_pivots_are_singular, lu_pivots_are_singular};
+
 impl SparseSolver for BaselineLuSolver {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.lu = None;
@@ -330,9 +333,8 @@ impl SparseSolver for BaselineLuSolver {
         let dense = Self::csc_to_dense(matrix);
         let lu = dense.lu();
 
-        // Check for singularity using diagonal of U
-        let u = lu.u();
-        if dim == 0 || (0..dim).any(|i| !u[(i, i)].is_finite() || u[(i, i)].norm() < 1e-14) {
+        // Check for singularity using a relative U-diagonal test.
+        if dense_lu_pivots_are_singular(&lu.u()) {
             return Err(SolverError::SingularMatrix);
         }
 
@@ -474,6 +476,13 @@ pub fn recommend_solver(
     nnz: usize,
     available_memory_gb: Option<f64>,
 ) -> (SolverRecommendation, String) {
+    if n == 0 {
+        return (
+            SolverRecommendation::Direct,
+            "Empty system: direct solver".into(),
+        );
+    }
+
     let density = (nnz as f64) / (n * n) as f64;
 
     // Estimate memory requirements
@@ -561,6 +570,7 @@ mod solver_selection_tests {
         let wrong_shape = CscMatrix::from(&nalgebra_sparse::coo::CooMatrix::new(1, 2));
         let solvers: Vec<Box<dyn SparseSolver>> = vec![
             Box::new(BaselineLuSolver::new()),
+            Box::new(crate::circuits::sparse_lu::SparseLuSolver::new()),
             Box::new(BiCgStabSolver::new()),
             Box::new(BiCGSTAB::default_criteria()),
             Box::new(GMRES::default_criteria()),
@@ -605,15 +615,16 @@ mod solver_selection_tests {
     }
 }
 
-/// Iterative BiCGSTAB solver with diagonal (Jacobi) preconditioning.
+/// Iterative BiCGSTAB solver with ILU(0) preconditioning and Jacobi fallback.
 ///
 /// Suitable for large, non-symmetric sparse systems typical of MNA.
-/// Uses left preconditioning with an easily computed diagonal inverse.
+/// Uses left preconditioning and a dense shadow residual so voltage-source
+/// systems do not break down on the first iteration.
 pub struct BiCgStabSolver {
     /// Cached copy of matrix for matvec operations.
     a: Option<CscMatrix<Complex<Scalar>>>,
-    /// Inverse of diagonal preconditioner M ≈ diag(A).
-    m_inv_diag: Option<DVector<Complex<Scalar>>>,
+    /// Left preconditioner built during the numeric phase.
+    preconditioner: Option<Box<dyn Preconditioner + Send + Sync>>,
     /// Matrix dimension.
     n: Option<usize>,
     /// Maximum iterations.
@@ -627,7 +638,7 @@ impl BiCgStabSolver {
     pub const fn new() -> Self {
         Self {
             a: None,
-            m_inv_diag: None,
+            preconditioner: None,
             n: None,
             max_iters: 2000,
             tol: 1e-8,
@@ -665,19 +676,6 @@ impl BiCgStabSolver {
     }
 
     #[inline]
-    fn apply_preconditioner(
-        m_inv_diag: &DVector<Complex<Scalar>>,
-        r: &DVector<Complex<Scalar>>,
-    ) -> DVector<Complex<Scalar>> {
-        // Jacobi: z = M^{-1} r, with M = diag(A)
-        let mut z = r.clone();
-        for i in 0..z.len() {
-            z[i] *= m_inv_diag[i];
-        }
-        z
-    }
-
-    #[inline]
     fn dot_conj(a: &DVector<Complex<Scalar>>, b: &DVector<Complex<Scalar>>) -> Complex<Scalar> {
         // Conjugate(a)^T b
         let mut acc = Complex::new(0.0, 0.0);
@@ -685,6 +683,18 @@ impl BiCgStabSolver {
             acc += a[i].conj() * b[i];
         }
         acc
+    }
+
+    fn shadow_residual(r: &DVector<Complex<Scalar>>) -> DVector<Complex<Scalar>> {
+        let mut r_tilde = r.clone();
+        for (i, value) in r_tilde.iter_mut().enumerate() {
+            *value += Complex::new(1.0, 0.25 * ((i % 5) as Scalar + 1.0));
+        }
+        if Self::dot_conj(&r_tilde, r).norm() < 1e-30 {
+            r.clone()
+        } else {
+            r_tilde
+        }
     }
 }
 
@@ -697,7 +707,7 @@ impl Default for BiCgStabSolver {
 impl SparseSolver for BiCgStabSolver {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.a = None;
-        self.m_inv_diag = None;
+        self.preconditioner = None;
         self.n = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -712,38 +722,12 @@ impl SparseSolver for BiCgStabSolver {
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.a = None;
-        self.m_inv_diag = None;
+        self.preconditioner = None;
         let n = self
             .n
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
         validate_numeric(matrix, n)?;
-
-        // Build diagonal inverse for Jacobi preconditioner
-        let mut diag = DVector::from_element(n, Complex::new(0.0, 0.0));
-        let col_offsets = matrix.col_offsets();
-        let row_indices = matrix.row_indices();
-        let values = matrix.values();
-        for j in 0..n {
-            let start = col_offsets[j];
-            let end = col_offsets[j + 1];
-            for idx in start..end {
-                let i = row_indices[idx];
-                if i == j {
-                    diag[i] = values[idx];
-                }
-            }
-        }
-        let mut inv = diag.clone();
-        for i in 0..n {
-            let d = diag[i];
-            if d.norm() < 1e-18 {
-                // Fallback to 1 on zero diagonal to avoid NaNs
-                inv[i] = Complex::new(1.0, 0.0);
-            } else {
-                inv[i] = Complex::new(1.0, 0.0) / d;
-            }
-        }
-        self.m_inv_diag = Some(inv);
+        self.preconditioner = Some(default_preconditioner(matrix)?);
         self.a = Some(matrix.clone());
         Ok(())
     }
@@ -756,8 +740,8 @@ impl SparseSolver for BiCgStabSolver {
             .a
             .as_ref()
             .ok_or_else(|| SolverError::Other("Must call numeric() before solve()".into()))?;
-        let m_inv = self
-            .m_inv_diag
+        let preconditioner = self
+            .preconditioner
             .as_ref()
             .ok_or_else(|| SolverError::Other("Preconditioner not built".into()))?;
         let n = rhs.len();
@@ -766,11 +750,16 @@ impl SparseSolver for BiCgStabSolver {
                 "RHS length does not match matrix".into(),
             ));
         }
+        if rhs.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::InvalidMatrix(
+                "RHS contains a nonfinite value".into(),
+            ));
+        }
 
         // Initial guess x0 = 0
         let mut x = DVector::from_element(n, Complex::new(0.0, 0.0));
         let mut r = rhs - &Self::spmv(a, &x);
-        let r_hat = r.clone();
+        let r_hat = Self::shadow_residual(&r);
         let mut v = DVector::from_element(n, Complex::new(0.0, 0.0));
         let mut p = DVector::from_element(n, Complex::new(0.0, 0.0));
 
@@ -798,7 +787,7 @@ impl SparseSolver for BiCgStabSolver {
             }
 
             // z = M^{-1} p
-            let z = Self::apply_preconditioner(m_inv, &p);
+            let z = preconditioner.apply(&p)?;
             v = Self::spmv(a, &z);
             let r_hat_v = Self::dot_conj(&r_hat, &v);
             if r_hat_v.norm() < 1e-30 {
@@ -821,7 +810,7 @@ impl SparseSolver for BiCgStabSolver {
                 return Ok(x);
             }
             // z_s = M^{-1} s
-            let z_s = Self::apply_preconditioner(m_inv, &s);
+            let z_s = preconditioner.apply(&s)?;
             let t = Self::spmv(a, &z_s);
             let tt = Self::dot_conj(&t, &t);
             if tt.norm() < 1e-30 {
@@ -870,18 +859,18 @@ impl SparseSolver for BiCgStabSolver {
             SolverStats {
                 success: true,
                 solve_time: Some(solve_time),
-                notes: vec!["BiCGSTAB (Jacobi)".into()],
+                notes: vec!["BiCGSTAB (ILU0)".into()],
                 ..Default::default()
             },
         ))
     }
 
     fn name(&self) -> &str {
-        "BiCGSTAB(Jacobi)"
+        "BiCGSTAB(ILU0)"
     }
 
     fn is_ready(&self) -> bool {
-        self.a.is_some() && self.m_inv_diag.is_some()
+        self.a.is_some() && self.preconditioner.is_some()
     }
 }
 
@@ -943,6 +932,21 @@ mod tests {
         );
         assert!(stats.success);
         assert!(stats.condition_estimate.is_some());
+    }
+
+    #[test]
+    fn bicgstab_solver_solves_mna_voltage_divider() {
+        let mut circuit = crate::circuits::sparse::SparseMnaBuilder::new(2, 20);
+        circuit.stamp_voltage_source(Some(0), None, Complex::new(10.0, 0.0));
+        circuit.stamp_resistor(Some(0), Some(1), 1000.0);
+        circuit.stamp_resistor(Some(1), None, 2000.0);
+        let (matrix, rhs) = circuit.finalize();
+        let mut solver = BiCgStabSolver::new();
+        solver.symbolic(&matrix).unwrap();
+        solver.numeric(&matrix).unwrap();
+        let solution = solver.solve(&rhs).unwrap();
+        assert_relative_eq!(solution[0].re, 10.0, epsilon = 1e-8);
+        assert_relative_eq!(solution[1].re, 10.0 * 2000.0 / 3000.0, epsilon = 1e-8);
     }
 
     #[test]

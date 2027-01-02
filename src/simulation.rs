@@ -72,6 +72,7 @@ pub enum SimulationError {
 }
 
 use nalgebra::DVector;
+use num_complex::Complex;
 
 use crate::circuits::stamp::{MnaBuilder, Node};
 
@@ -153,6 +154,12 @@ struct VoltageSourceElem {
     neg: Node,
     value_fn: SourceFn,
 }
+
+type InitialTransientState = (
+    DVector<Complex<Scalar>>,
+    DVector<Complex<Scalar>>,
+    Vec<Scalar>,
+);
 
 /// Turnkey transient engine built on the dense MNA builder with implicit integrators.
 pub struct MnaTransientEngine {
@@ -268,6 +275,53 @@ impl MnaTransientEngine {
         }
         mna
     }
+
+    fn solve_initial(
+        &self,
+        capacitors: &[CapacitorElem],
+        inductors: &[InductorElem],
+    ) -> Result<InitialTransientState, SimulationError> {
+        // Enforce initial conditions without advancing time. The extra voltage
+        // sources give the capacitor currents needed for trapezoidal integration.
+        let mut initial = self.system_at(0.0);
+        for c in capacitors {
+            initial.stamp_voltage_source(c.a, c.b, c.v_prev.into());
+        }
+        for l in inductors {
+            initial.stamp_current_source(l.a, l.b, (-l.i_prev).into());
+        }
+        if let Some(x) = initial.solve() {
+            let (voltages, currents) = initial.split_solution(x);
+            let sources = self.voltage_sources.len();
+            let cap_currents = (0..capacitors.len())
+                .map(|idx| currents[sources + idx].re)
+                .collect();
+            return Ok((voltages, currents, cap_currents));
+        }
+
+        // Capacitor IC stamps are redundant when a voltage source already fixes
+        // the same branch. Retry with capacitors open and verify the ICs.
+        let mut relaxed = self.system_at(0.0);
+        for l in inductors {
+            relaxed.stamp_current_source(l.a, l.b, (-l.i_prev).into());
+        }
+        let x = relaxed.solve().ok_or_else(|| {
+            SimulationError::InvalidConfig(
+                "singular initial circuit or incompatible initial conditions".into(),
+            )
+        })?;
+        let (voltages, currents) = relaxed.split_solution(x);
+        let potential = |node: Node| node.map_or(0.0, |i| voltages[i].re);
+        for c in capacitors {
+            let voltage = potential(c.a) - potential(c.b);
+            if (voltage - c.v_prev).abs() > 1e-9 * (1.0 + c.v_prev.abs()) {
+                return Err(SimulationError::InvalidConfig(
+                    "singular initial circuit or incompatible initial conditions".into(),
+                ));
+            }
+        }
+        Ok((voltages, currents, vec![0.0; capacitors.len()]))
+    }
 }
 
 // Branch current from a to b is G * (Va - Vb) + history.
@@ -362,15 +416,8 @@ impl SimulationEngine for MnaTransientEngine {
         let mut capacitors = self.capacitors.clone();
         let mut inductors = self.inductors.clone();
 
-        // Enforce initial conditions without advancing time. The extra voltage
-        // sources give the capacitor currents needed for trapezoidal integration.
-        let mut initial = self.system_at(0.0);
-        for c in &capacitors {
-            initial.stamp_voltage_source(c.a, c.b, c.v_prev.into());
-        }
-        for l in &inductors {
-            initial.stamp_current_source(l.a, l.b, (-l.i_prev).into());
-        }
+        let (initial_voltages, initial_currents, initial_cap_currents) =
+            self.solve_initial(&capacitors, &inductors)?;
         let mut factorization = None;
         for step in 0..=steps {
             let time = step as Scalar * dt;
@@ -380,12 +427,7 @@ impl SimulationEngine for MnaTransientEngine {
                 (_, method) => method,
             };
             let (voltages, currents) = if step == 0 {
-                let x = initial.solve().ok_or_else(|| {
-                    SimulationError::InvalidConfig(
-                        "singular initial circuit or incompatible initial conditions".into(),
-                    )
-                })?;
-                initial.split_solution(x)
+                (initial_voltages.clone(), initial_currents.clone())
             } else {
                 let mut mna = self.system_at(time);
                 for c in &capacitors {
@@ -398,10 +440,21 @@ impl SimulationEngine for MnaTransientEngine {
                 if step == 2 && matches!(self.integrator, TimeIntegrator::Bdf2) {
                     factorization = None;
                 }
-                let lu = factorization.get_or_insert_with(|| a.lu());
+                let lu = factorization.get_or_insert_with(|| a.clone().lu());
+                if crate::circuits::linsolve::dense_lu_pivots_are_singular(&lu.u()) {
+                    return Err(SimulationError::InvalidConfig(format!(
+                        "singular circuit at step {step}"
+                    )));
+                }
                 let x = lu.solve(&b).ok_or_else(|| {
                     SimulationError::InvalidConfig(format!("singular circuit at step {step}"))
                 })?;
+                let residual = &a * &x - &b;
+                if residual.norm() > 1e-8 * b.norm().max(1.0) {
+                    return Err(SimulationError::InvalidConfig(format!(
+                        "inconsistent circuit solve at step {step}"
+                    )));
+                }
                 mna.split_solution(x)
             };
             if voltages
@@ -418,7 +471,7 @@ impl SimulationEngine for MnaTransientEngine {
             for (idx, c) in capacitors.iter_mut().enumerate() {
                 let v = potential(c.a) - potential(c.b);
                 c.i_prev = if step == 0 {
-                    currents[sources + idx].re
+                    initial_cap_currents[idx]
                 } else {
                     c.companion(method, dt).current(v)
                 };
@@ -560,5 +613,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capacitor_in_parallel_with_matching_source_starts() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Trapezoidal);
+        engine.add_voltage_source(Some(0), None, |_| 5.0);
+        engine.add_capacitor(Some(0), None, 1e-6, 5.0);
+        let config =
+            SimulationConfig::time("hold", Duration::from_micros(20), Duration::from_micros(10));
+        engine.run(&config).expect("matching capacitor IC");
+        let waveform = engine.waveform();
+        assert_eq!(waveform.len(), 3);
+        for voltage in &waveform.node_voltages {
+            approx::assert_relative_eq!(voltage[0], 5.0, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn capacitor_in_parallel_with_mismatched_source_is_rejected() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Bdf1);
+        engine.add_voltage_source(Some(0), None, |_| 5.0);
+        engine.add_capacitor(Some(0), None, 1e-6, 0.0);
+        let config = SimulationConfig::time(
+            "clash",
+            Duration::from_micros(10),
+            Duration::from_micros(10),
+        );
+        assert!(engine.run(&config).is_err());
     }
 }

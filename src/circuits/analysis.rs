@@ -5,9 +5,11 @@ use crate::circuits::stamp::{MnaBuilder, SolveReport};
 use crate::math::Scalar;
 
 #[cfg(feature = "sparse")]
-use crate::circuits::solver::{BaselineLuSolver, SparseSolver};
+use crate::circuits::solver::SparseSolver;
 #[cfg(feature = "sparse")]
 use crate::circuits::sparse::SparseMnaBuilder;
+#[cfg(feature = "sparse")]
+use crate::circuits::sparse_lu::SparseLuSolver;
 
 /// Dense admittance matrix used in nodal analysis.
 pub type AdmittanceMatrix = DMatrix<Complex<Scalar>>;
@@ -37,7 +39,8 @@ impl NodalAnalysis {
     /// Solves for nodal voltages using LU factorization.
     #[must_use]
     pub fn solve(&self) -> Option<DVector<Complex<Scalar>>> {
-        self.admittance.clone().lu().solve(&self.current)
+        crate::circuits::linsolve::solve_dense_lu(&self.admittance, &self.current)
+            .map(|(solution, _)| solution)
     }
 }
 
@@ -159,8 +162,8 @@ pub fn write_ac_points_mna_node_csv<W: Write>(
 }
 
 /// Sweeps a circuit with a fixed number of nodes and voltage sources.
-/// The builder collects sparse entries. The default solver converts each
-/// matrix to dense storage for LU factorization.
+/// The builder collects sparse entries. The default solver factors each
+/// matrix with sparse LU and reuses the symbolic dimension check.
 ///
 /// # Arguments
 ///
@@ -222,7 +225,7 @@ where
     let (first_matrix, first_rhs) = first_mna.clone().finalize();
 
     // Create solver and perform symbolic analysis once
-    let mut solver = BaselineLuSolver::new();
+    let mut solver = SparseLuSolver::new();
     if let Err(e) = solver.symbolic(&first_matrix) {
         // Symbolic phase failed - return failure for all frequencies
         let failure_report = SolveReport {
@@ -352,6 +355,14 @@ mod tests {
 
     use super::*;
     use crate::circuits::network::{ConnectionKind, Network};
+
+    #[test]
+    fn solve_rejects_nonfinite_matrix() {
+        let mut system = NodalAnalysis::new(1);
+        system.admittance[(0, 0)] = Complex::new(f64::NAN, 0.0);
+        system.current[0] = Complex::new(1.0, 0.0);
+        assert!(system.solve().is_none());
+    }
 
     #[test]
     fn solve_returns_expected_voltage() {

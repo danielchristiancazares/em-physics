@@ -393,11 +393,25 @@ fn pole_change(old: &[CScalar], new: &[CScalar]) -> Scalar {
         return 0.0;
     }
 
-    let max_change: Scalar = old
-        .iter()
-        .zip(new.iter())
-        .map(|(o, n)| (o - n).norm() / o.norm().max(1e-10))
-        .fold(0.0, Scalar::max);
+    // Eigenvalues are unordered, so match each old pole to the nearest unused new pole.
+    let mut used = vec![false; new.len()];
+    let mut max_change: Scalar = 0.0;
+    for o in old {
+        let mut best = None;
+        for (j, n) in new.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            let distance = (o - n).norm();
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((j, distance));
+            }
+        }
+        if let Some((j, distance)) = best {
+            used[j] = true;
+            max_change = max_change.max(distance / o.norm().max(1e-10));
+        }
+    }
 
     max_change
 }

@@ -124,33 +124,41 @@ pub fn rcm_ordering(matrix: &CscMatrix<Complex<Scalar>>) -> Permutation {
     let mut visited = vec![false; n];
     let mut queue = VecDeque::new();
 
-    queue.push_back(start);
-    visited[start] = true;
+    let mut start = start;
+    loop {
+        queue.push_back(start);
+        visited[start] = true;
 
-    while let Some(node) = queue.pop_front() {
-        ordering.push(node);
+        while let Some(node) = queue.pop_front() {
+            ordering.push(node);
 
-        // Get unvisited neighbors sorted by degree
-        let mut neighbors: Vec<usize> = adj[node]
-            .iter()
-            .copied()
-            .filter(|&neighbor| !visited[neighbor])
-            .collect();
+            // Get unvisited neighbors sorted by degree
+            let mut neighbors: Vec<usize> = adj[node]
+                .iter()
+                .copied()
+                .filter(|&neighbor| !visited[neighbor])
+                .collect();
 
-        neighbors.sort_by_key(|&neighbor| adj[neighbor].len());
+            neighbors.sort_by_key(|&neighbor| adj[neighbor].len());
 
-        for neighbor in neighbors {
-            if !visited[neighbor] {
-                visited[neighbor] = true;
-                queue.push_back(neighbor);
+            for neighbor in neighbors {
+                if !visited[neighbor] {
+                    visited[neighbor] = true;
+                    queue.push_back(neighbor);
+                }
             }
         }
-    }
 
-    // Add any unvisited nodes (disconnected components)
-    for (i, seen) in visited.iter().enumerate() {
-        if !seen {
-            ordering.push(i);
+        // Continue BFS on remaining disconnected components.
+        let next = visited
+            .iter()
+            .enumerate()
+            .filter(|(_, seen)| !**seen)
+            .min_by_key(|(idx, _)| adj[*idx].len())
+            .map(|(idx, _)| idx);
+        match next {
+            Some(node) => start = node,
+            None => break,
         }
     }
 
@@ -386,6 +394,43 @@ mod tests {
         let mut sorted = perm;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rcm_orders_disconnected_components_by_bfs() {
+        // Two disconnected paths: 0-1-2 and 3-4-5. A leftover append would keep
+        // the second component in natural order after reversing the first.
+        let mut coo = nalgebra_sparse::coo::CooMatrix::new(6, 6);
+        for &(a, b) in &[(0, 1), (1, 2), (3, 4), (4, 5)] {
+            coo.push(a, a, Complex::new(2.0, 0.0));
+            coo.push(b, b, Complex::new(2.0, 0.0));
+            coo.push(a, b, Complex::new(-1.0, 0.0));
+            coo.push(b, a, Complex::new(-1.0, 0.0));
+        }
+        let perm = rcm_ordering(&CscMatrix::from(&coo));
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..6).collect::<Vec<_>>());
+        let first = perm
+            .iter()
+            .position(|&n| n == 3 || n == 4 || n == 5)
+            .unwrap();
+        assert_eq!(perm[first..].iter().copied().filter(|n| *n >= 3).count(), 3);
+        // BFS/RCM on a path should not leave the component scrambled as 5,4,3
+        // solely because leftovers were appended in index order then reversed
+        // with the first component. Bandwidth of the second path stays 1.
+        let bw = compute_bandwidth(
+            &CscMatrix::from(&{
+                let mut coo = nalgebra_sparse::coo::CooMatrix::new(6, 6);
+                for &(a, b) in &[(0, 1), (1, 2), (3, 4), (4, 5)] {
+                    coo.push(a, b, Complex::new(-1.0, 0.0));
+                    coo.push(b, a, Complex::new(-1.0, 0.0));
+                }
+                coo
+            }),
+            &perm,
+        );
+        assert!(bw <= 2, "disconnected RCM bandwidth {bw}");
     }
 
     #[test]
