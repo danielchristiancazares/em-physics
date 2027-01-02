@@ -250,6 +250,8 @@ pub trait SparseSolver {
 pub struct BaselineLuSolver {
     /// Cached dense LU factorization.
     lu: Option<nalgebra::LU<Complex<Scalar>, nalgebra::Dyn, nalgebra::Dyn>>,
+    /// Dense matrix used for residual checks.
+    matrix: Option<DMatrix<Complex<Scalar>>>,
     /// Matrix dimensions.
     dimension: Option<usize>,
     /// Number of nonzeros in original matrix.
@@ -261,6 +263,7 @@ impl BaselineLuSolver {
     pub const fn new() -> Self {
         Self {
             lu: None,
+            matrix: None,
             dimension: None,
             nnz: None,
         }
@@ -307,6 +310,7 @@ pub(crate) use super::linsolve::{dense_lu_pivots_are_singular, lu_pivots_are_sin
 impl SparseSolver for BaselineLuSolver {
     fn symbolic(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.lu = None;
+        self.matrix = None;
         self.dimension = None;
         if matrix.nrows() != matrix.ncols() {
             return Err(SolverError::InvalidMatrix(format!(
@@ -323,6 +327,7 @@ impl SparseSolver for BaselineLuSolver {
 
     fn numeric(&mut self, matrix: &CscMatrix<Complex<Scalar>>) -> Result<(), SolverError> {
         self.lu = None;
+        self.matrix = None;
         let dim = self
             .dimension
             .ok_or_else(|| SolverError::Other("Must call symbolic() before numeric()".into()))?;
@@ -331,7 +336,7 @@ impl SparseSolver for BaselineLuSolver {
 
         // Convert to dense and factor
         let dense = Self::csc_to_dense(matrix);
-        let lu = dense.lu();
+        let lu = dense.clone().lu();
 
         // Check for singularity using a relative U-diagonal test.
         if dense_lu_pivots_are_singular(&lu.u()) {
@@ -339,6 +344,7 @@ impl SparseSolver for BaselineLuSolver {
         }
 
         self.lu = Some(lu);
+        self.matrix = Some(dense);
         Ok(())
     }
 
@@ -356,11 +362,24 @@ impl SparseSolver for BaselineLuSolver {
                 "RHS length does not match matrix".into(),
             ));
         }
+        if rhs.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::InvalidMatrix(
+                "RHS contains a nonfinite value".into(),
+            ));
+        }
         let solution = lu.solve(rhs).ok_or(SolverError::SingularMatrix)?;
         if solution.iter().any(|x| !x.is_finite()) {
             return Err(SolverError::NumericalInstability(
                 "Nonfinite LU solution".into(),
             ));
+        }
+        if let Some(matrix) = &self.matrix {
+            let residual = matrix * &solution - rhs;
+            if residual.norm() > 1e-8 * rhs.norm().max(1.0) {
+                return Err(SolverError::NumericalInstability(
+                    "Dense LU residual is too large".into(),
+                ));
+            }
         }
         Ok(solution)
     }
@@ -420,7 +439,7 @@ impl SparseSolver for BaselineLuSolver {
     }
 
     fn is_ready(&self) -> bool {
-        self.lu.is_some()
+        self.lu.is_some() && self.matrix.is_some()
     }
 }
 

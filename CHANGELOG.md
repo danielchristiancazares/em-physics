@@ -11,9 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Sparse LU with partial pivoting for the `sparse` feature. Sparse MNA solves and AC sweeps use this direct solver instead of converting every matrix to dense storage.
 - ILU(0) preconditioning with structural diagonal matching, used by BiCGSTAB, GMRES, and `BiCgStabSolver`.
+- Baseline dense LU now rejects nonfinite right-hand sides and residual-inconsistent solutions, matching the sparse LU checks.
 
 ### Fixed
 
+- Drude permittivity now uses the crate `e^{+jwt}` convention, so conductivity is positive and the DC limit is `eps0 * wp^2 / gamma`.
+- Transient starts accept redundant capacitor constraints such as parallel capacitors, consistent capacitor loops, and mixed independent branches.
+- Trapezoidal integration takes a backward Euler first step so a capacitor held by a voltage source does not ring.
+- A zero electric-field direction stays finite instead of normalizing to NaN.
 - Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.
 - Iterative solvers no longer break down on MNA systems with voltage sources.
 - Transient starts accept a capacitor whose initial voltage already matches a parallel voltage source, and later steps reject singular or residual-inconsistent factorizations.

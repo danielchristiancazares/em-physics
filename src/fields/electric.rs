@@ -50,7 +50,12 @@ impl ElectricField {
         angular_frequency: Option<Scalar>,
         kind: ElectricFieldKind,
     ) -> Self {
-        let normalized = direction.normalize();
+        let norm = direction.norm();
+        let normalized = if norm.is_finite() && norm > 0.0 {
+            direction / norm
+        } else {
+            R3::zeros()
+        };
         Self {
             magnitude,
             direction: normalized,
@@ -73,5 +78,17 @@ mod tests {
         assert_relative_eq!(field.direction.norm(), 1.0, epsilon = 1.0e-12);
         assert_eq!(field.kind, ElectricFieldKind::Static);
         assert!(field.angular_frequency.is_none());
+    }
+
+    #[test]
+    fn zero_direction_stays_finite() {
+        let field = ElectricField::static_field(1.0, R3::zeros());
+        assert!(
+            field
+                .direction
+                .iter()
+                .all(|component| component.is_finite())
+        );
+        assert_relative_eq!(field.direction.norm(), 0.0, epsilon = 1.0e-12);
     }
 }

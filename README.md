@@ -84,7 +84,8 @@ fn main() -> Result<(), SimulationError> {
 - Each transient run starts at the supplied capacitor voltages and inductor
   currents. These constraints must give a unique initial solution. The solver
   uses fixed steps through the last sample at or before the duration.
-  BDF2 starts with backward Euler.
+  BDF2 starts with backward Euler. Trapezoidal does the same when a
+  capacitor initial current cannot be recovered from a redundant constraint.
 - SPICE input accepts linear R, L, C, V and I cards, optional `.end`, and
   AC phases in degrees. Omit title lines and simulator directives. AC stamping
   uses only the AC part of each source.

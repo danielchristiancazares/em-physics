@@ -159,6 +159,7 @@ type InitialTransientState = (
     DVector<Complex<Scalar>>,
     DVector<Complex<Scalar>>,
     Vec<Scalar>,
+    bool,
 );
 
 /// Turnkey transient engine built on the dense MNA builder with implicit integrators.
@@ -276,51 +277,88 @@ impl MnaTransientEngine {
         mna
     }
 
+    fn capacitor_voltage(voltages: &DVector<Complex<Scalar>>, capacitor: &CapacitorElem) -> Scalar {
+        let potential = |node: Node| node.map_or(0.0, |i| voltages[i].re);
+        potential(capacitor.a) - potential(capacitor.b)
+    }
+
+    fn ic_matches(voltage: Scalar, target: Scalar) -> bool {
+        (voltage - target).abs() <= 1e-9 * (1.0 + target.abs())
+    }
+
+    fn solve_with_cap_stamps(
+        &self,
+        capacitors: &[CapacitorElem],
+        inductors: &[InductorElem],
+        stamped: &[bool],
+    ) -> Option<InitialTransientState> {
+        let mut initial = self.system_at(0.0);
+        let mut stamp_order = Vec::new();
+        for (idx, capacitor) in capacitors.iter().enumerate() {
+            if stamped[idx] {
+                initial.stamp_voltage_source(capacitor.a, capacitor.b, capacitor.v_prev.into());
+                stamp_order.push(idx);
+            }
+        }
+        for inductor in inductors {
+            initial.stamp_current_source(inductor.a, inductor.b, (-inductor.i_prev).into());
+        }
+        let solution = initial.solve()?;
+        let (voltages, currents) = initial.split_solution(solution);
+        let sources = self.voltage_sources.len();
+        let mut cap_currents = vec![0.0; capacitors.len()];
+        for (offset, &idx) in stamp_order.iter().enumerate() {
+            cap_currents[idx] = currents[sources + offset].re;
+        }
+        let currents_complete = stamped.iter().all(|stamp| *stamp);
+        Some((voltages, currents, cap_currents, currents_complete))
+    }
+
     fn solve_initial(
         &self,
         capacitors: &[CapacitorElem],
         inductors: &[InductorElem],
     ) -> Result<InitialTransientState, SimulationError> {
-        // Enforce initial conditions without advancing time. The extra voltage
-        // sources give the capacitor currents needed for trapezoidal integration.
-        let mut initial = self.system_at(0.0);
-        for c in capacitors {
-            initial.stamp_voltage_source(c.a, c.b, c.v_prev.into());
-        }
-        for l in inductors {
-            initial.stamp_current_source(l.a, l.b, (-l.i_prev).into());
-        }
-        if let Some(x) = initial.solve() {
-            let (voltages, currents) = initial.split_solution(x);
-            let sources = self.voltage_sources.len();
-            let cap_currents = (0..capacitors.len())
-                .map(|idx| currents[sources + idx].re)
-                .collect();
-            return Ok((voltages, currents, cap_currents));
-        }
-
-        // Capacitor IC stamps are redundant when a voltage source already fixes
-        // the same branch. Retry with capacitors open and verify the ICs.
-        let mut relaxed = self.system_at(0.0);
-        for l in inductors {
-            relaxed.stamp_current_source(l.a, l.b, (-l.i_prev).into());
-        }
-        let x = relaxed.solve().ok_or_else(|| {
+        // Stamp only an independent subset of capacitor IC constraints. Parallel
+        // capacitors, capacitor loops, and capacitors across voltage sources
+        // otherwise overconstrain the initial MNA system.
+        let incompatible = || {
             SimulationError::InvalidConfig(
                 "singular initial circuit or incompatible initial conditions".into(),
             )
-        })?;
-        let (voltages, currents) = relaxed.split_solution(x);
-        let potential = |node: Node| node.map_or(0.0, |i| voltages[i].re);
-        for c in capacitors {
-            let voltage = potential(c.a) - potential(c.b);
-            if (voltage - c.v_prev).abs() > 1e-9 * (1.0 + c.v_prev.abs()) {
-                return Err(SimulationError::InvalidConfig(
-                    "singular initial circuit or incompatible initial conditions".into(),
-                ));
+        };
+        let mut stamped = vec![false; capacitors.len()];
+        loop {
+            if let Some(state) = self.solve_with_cap_stamps(capacitors, inductors, &stamped) {
+                let (voltages, currents, cap_currents, currents_complete) = state;
+                if let Some(idx) = capacitors.iter().enumerate().find_map(|(idx, capacitor)| {
+                    (!stamped[idx]
+                        && !Self::ic_matches(
+                            Self::capacitor_voltage(&voltages, capacitor),
+                            capacitor.v_prev,
+                        ))
+                    .then_some(idx)
+                }) {
+                    stamped[idx] = true;
+                    continue;
+                }
+                if capacitors.iter().all(|capacitor| {
+                    Self::ic_matches(
+                        Self::capacitor_voltage(&voltages, capacitor),
+                        capacitor.v_prev,
+                    )
+                }) {
+                    return Ok((voltages, currents, cap_currents, currents_complete));
+                }
+                return Err(incompatible());
             }
+
+            if let Some(idx) = stamped.iter().position(|stamp| !*stamp) {
+                stamped[idx] = true;
+                continue;
+            }
+            return Err(incompatible());
         }
-        Ok((voltages, currents, vec![0.0; capacitors.len()]))
     }
 }
 
@@ -416,14 +454,17 @@ impl SimulationEngine for MnaTransientEngine {
         let mut capacitors = self.capacitors.clone();
         let mut inductors = self.inductors.clone();
 
-        let (initial_voltages, initial_currents, initial_cap_currents) =
+        let (initial_voltages, initial_currents, initial_cap_currents, cap_currents_complete) =
             self.solve_initial(&capacitors, &inductors)?;
         let mut factorization = None;
         for step in 0..=steps {
             let time = step as Scalar * dt;
-            // BDF2 needs two distinct samples. Start with backward Euler.
+            // BDF2 needs two distinct samples. Trapezoidal also starts with
+            // backward Euler when redundant capacitor constraints left the
+            // initial capacitor currents incomplete.
             let method = match (step, self.integrator) {
                 (1, TimeIntegrator::Bdf2) => TimeIntegrator::Bdf1,
+                (1, TimeIntegrator::Trapezoidal) if !cap_currents_complete => TimeIntegrator::Bdf1,
                 (_, method) => method,
             };
             let (voltages, currents) = if step == 0 {
@@ -437,7 +478,11 @@ impl SimulationEngine for MnaTransientEngine {
                     l.companion(method, dt).stamp(&mut mna, l.a, l.b);
                 }
                 let (a, b) = mna.system_matrix_and_rhs();
-                if step == 2 && matches!(self.integrator, TimeIntegrator::Bdf2) {
+                if step == 2
+                    && (matches!(self.integrator, TimeIntegrator::Bdf2)
+                        || (matches!(self.integrator, TimeIntegrator::Trapezoidal)
+                            && !cap_currents_complete))
+                {
                     factorization = None;
                 }
                 let lu = factorization.get_or_insert_with(|| a.clone().lu());
@@ -628,6 +673,64 @@ mod tests {
         for voltage in &waveform.node_voltages {
             approx::assert_relative_eq!(voltage[0], 5.0, epsilon = 1e-9);
         }
+    }
+
+    #[test]
+    fn parallel_capacitors_with_matching_ics_discharge() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Bdf1);
+        engine.add_resistor(Some(0), None, 1000.0);
+        engine.add_capacitor(Some(0), None, 1e-6, 1.0);
+        engine.add_capacitor(Some(0), None, 1e-6, 1.0);
+        let config = SimulationConfig::time(
+            "parallel",
+            Duration::from_millis(1),
+            Duration::from_micros(10),
+        );
+        engine
+            .run(&config)
+            .expect("matching parallel capacitor ICs");
+        let waveform = engine.waveform();
+        approx::assert_relative_eq!(waveform.node_voltages[0][0], 1.0, epsilon = 1e-12);
+        // Two 1 µF capacitors in parallel with 1 kΩ give a 2 ms time constant.
+        approx::assert_relative_eq!(
+            waveform.node_voltages.last().unwrap()[0],
+            (-0.5f64).exp(),
+            epsilon = 0.002
+        );
+    }
+
+    #[test]
+    fn trapezoidal_source_with_parallel_capacitor_keeps_steady_current() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Trapezoidal);
+        engine.add_voltage_source(Some(0), None, |t| 1000.0f64.mul_add(t, 5.0));
+        engine.add_capacitor(Some(0), None, 1e-6, 5.0);
+        let config =
+            SimulationConfig::time("ramp", Duration::from_micros(50), Duration::from_micros(10));
+        engine.run(&config).expect("ramp source");
+        let waveform = engine.waveform();
+        for current in waveform.source_currents.iter().skip(1) {
+            approx::assert_relative_eq!(current[0], -1e-3, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn mixed_redundant_and_independent_capacitor_ics_start() {
+        let mut engine = MnaTransientEngine::new(2, TimeIntegrator::Bdf1);
+        engine.add_voltage_source(Some(0), None, |_| 5.0);
+        engine.add_capacitor(Some(0), None, 1e-6, 5.0);
+        engine.add_resistor(Some(1), None, 1000.0);
+        engine.add_capacitor(Some(1), None, 1e-6, 2.0);
+        let config =
+            SimulationConfig::time("mixed", Duration::from_millis(1), Duration::from_micros(10));
+        engine.run(&config).expect("mixed capacitor ICs");
+        let waveform = engine.waveform();
+        approx::assert_relative_eq!(waveform.node_voltages[0][0], 5.0, epsilon = 1e-9);
+        approx::assert_relative_eq!(waveform.node_voltages[0][1], 2.0, epsilon = 1e-9);
+        approx::assert_relative_eq!(
+            waveform.node_voltages.last().unwrap()[1],
+            2.0 * (-1.0f64).exp(),
+            epsilon = 0.004
+        );
     }
 
     #[test]
