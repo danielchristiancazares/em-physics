@@ -43,6 +43,7 @@ pub fn magnetic_field_segment(
     current: CScalar,
     samples: usize,
 ) -> C3 {
+    let samples = samples.max(1);
     let dl = (segment.end - segment.start) / samples as Scalar;
     let mu = VACUUM_PERMEABILITY;
     let coeff = CScalar::new(mu / (4.0 * std::f64::consts::PI), 0.0) * current;
@@ -107,6 +108,7 @@ pub fn vector_potential_segment(
     current: CScalar,
     samples: usize,
 ) -> C3 {
+    let samples = samples.max(1);
     let dl = (segment.end - segment.start) / samples as Scalar;
     let mu = VACUUM_PERMEABILITY;
     let coeff = CScalar::new(mu / (4.0 * std::f64::consts::PI), 0.0) * current;
@@ -221,6 +223,23 @@ mod tests {
         let err = ((bn[0] - bc[0]).norm() + (bn[1] - bc[1]).norm() + (bn[2] - bc[2]).norm())
             / (bn[0].norm() + bn[1].norm() + bn[2].norm()).max(1e-12);
         assert!(err < 1e-4, "relative error too large: {err}");
+    }
+
+    #[test]
+    fn zero_sample_quadrature_uses_one_midpoint() {
+        let seg = WireSegment3D {
+            start: R3::new(-0.5, 0.0, 0.0),
+            end: R3::new(0.5, 0.0, 0.0),
+        };
+        let p = R3::new(0.0, 0.2, 0.0);
+        let i = CScalar::new(2.0, 0.0);
+        let b0 = magnetic_field_segment(p, &seg, i, 0);
+        let b1 = magnetic_field_segment(p, &seg, i, 1);
+        let a0 = vector_potential_segment(p, &seg, i, 0);
+        let a1 = vector_potential_segment(p, &seg, i, 1);
+        assert!(b0.norm() > 0.0);
+        assert_relative_eq!(b0.norm(), b1.norm(), epsilon = 1e-18);
+        assert_relative_eq!(a0.norm(), a1.norm(), epsilon = 1e-18);
     }
 
     #[test]

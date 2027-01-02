@@ -140,7 +140,38 @@ pub fn solve_dirichlet_single_layer(
     boundary_potential: &DVector<Scalar>,
 ) -> Option<DVector<Scalar>> {
     let s = build_single_layer_matrix(panels);
-    s.lu().solve(boundary_potential)
+    let n = s.nrows();
+    if n != s.ncols() || n != boundary_potential.len() {
+        return None;
+    }
+    if s.iter()
+        .chain(boundary_potential.iter())
+        .any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let lu = s.clone().lu();
+    let u = lu.u();
+    let dim = u.nrows().min(u.ncols());
+    let mut max_pivot: Scalar = 0.0;
+    let mut min_pivot = Scalar::INFINITY;
+    for i in 0..dim {
+        let pivot = u[(i, i)].abs();
+        max_pivot = max_pivot.max(pivot);
+        min_pivot = min_pivot.min(pivot);
+    }
+    if !min_pivot.is_finite() || max_pivot == 0.0 || min_pivot <= 1e-14 * max_pivot {
+        return None;
+    }
+    let solution = lu.solve(boundary_potential)?;
+    if solution.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let residual = &s * &solution - boundary_potential;
+    if residual.norm() > 1e-8 * boundary_potential.norm().max(1.0) {
+        return None;
+    }
+    Some(solution)
 }
 
 #[cfg(test)]
@@ -158,6 +189,17 @@ mod tests {
         let s = build_single_layer_matrix(&panels);
         assert!(s[(0, 0)].is_finite());
         assert!(s[(0, 0)] > 0.0);
+    }
+
+    #[test]
+    fn dirichlet_solve_rejects_mismatched_boundary_data() {
+        let panels = [FlatPanel::new(
+            R3::new(0.0, 0.0, 0.0),
+            R3::new(0.0, 0.0, 1.0),
+            1.0,
+        )];
+        let boundary = DVector::from_vec(vec![1.0, 0.0]);
+        assert!(solve_dirichlet_single_layer(&panels, &boundary).is_none());
     }
 
     #[test]

@@ -339,38 +339,31 @@ impl MnaBuilder {
                 let v = self.a[(i, j)];
                 row_norm += v.norm();
             }
-            if row_norm <= 1e-14 {
+            if row_norm == 0.0 {
                 report.floating_nodes.push(i);
             }
         }
 
-        let lu = self.a.clone().lu();
-        // Condition estimate from U diagonal (ratio max/min magnitude).
-        let mut max_d = 0.0;
-        let mut min_d = f64::INFINITY;
-        let u = lu.u();
-        let dim = u.nrows().min(u.ncols());
-        for k in 0..dim {
-            let d = u[(k, k)].norm();
-            if d > max_d {
-                max_d = d;
-            }
-            if d < min_d {
-                min_d = d;
-            }
+        let solved = crate::circuits::linsolve::solve_dense_lu(&self.a, &self.b);
+        if let Some((_, cond)) = &solved {
+            report.cond_estimate = *cond;
         }
-        if min_d.is_finite() && min_d > 0.0 {
-            report.cond_estimate = Some(max_d / min_d);
-        }
-
-        let sol = lu
-            .solve(&self.b)
-            .filter(|x| x.iter().all(|v| v.is_finite()));
+        let sol = solved.map(|(solution, _)| solution);
         report.success = sol.is_some();
+        if sol.is_none() {
+            report.notes.push("linear solve failed".into());
+        }
         if !report.floating_nodes.is_empty() {
             report
                 .notes
                 .push("floating nodes detected; results may be invalid".into());
+        }
+        if let Some(cond) = report.cond_estimate
+            && cond > 1e12
+        {
+            report.notes.push(format!(
+                "Warning: ill-conditioned matrix (cond ≈ {cond:.2e})"
+            ));
         }
         (sol, report)
     }
@@ -514,6 +507,25 @@ mod tests_mna {
         let (x, _r) = mna.solve_with_report();
         let x = x.expect("solution");
         assert_relative_eq!(x[1].re, 1.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn floating_pair_is_rejected_as_singular() {
+        let mut mna = MnaBuilder::new(2);
+        mna.stamp_resistor(Some(0), Some(1), 1000.0);
+        mna.stamp_current_source(Some(0), Some(1), Complex::new(1.0, 0.0));
+        let (sol, report) = mna.solve_with_report();
+        assert!(sol.is_none());
+        assert!(!report.success);
+    }
+
+    #[test]
+    fn small_admittance_still_solves() {
+        let mut mna = MnaBuilder::new(1);
+        mna.stamp_capacitor(Some(0), None, 1e-12, AcContext { omega: 1e-4 });
+        mna.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        let x = mna.solve().expect("small but nonsingular system");
+        assert_relative_eq!(x[0].im, -1e16, epsilon = 1e4);
     }
 
     #[test]

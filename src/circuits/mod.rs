@@ -7,6 +7,8 @@ pub mod component;
 /// Iterative Krylov subspace solvers (feature = "sparse").
 #[cfg(feature = "sparse")]
 pub mod iterative;
+/// Shared dense LU solve helpers.
+pub(crate) mod linsolve;
 /// Aggregate network composition helpers.
 pub mod network;
 /// N-port networks and Touchstone import.
@@ -14,12 +16,18 @@ pub mod nport;
 /// Matrix ordering and reordering algorithms (feature = "sparse").
 #[cfg(feature = "sparse")]
 pub mod ordering;
+/// Preconditioners for iterative sparse solvers (feature = "sparse").
+#[cfg(feature = "sparse")]
+pub mod preconditioner;
 /// Sparse linear system solvers (feature = "sparse").
 #[cfg(feature = "sparse")]
 pub mod solver;
 /// Optional sparse helpers (feature = "sparse").
 #[cfg(feature = "sparse")]
 pub mod sparse;
+/// Sparse LU factorization with partial pivoting (feature = "sparse").
+#[cfg(feature = "sparse")]
+pub mod sparse_lu;
 /// SPICE netlist importer (linear subset).
 pub mod spice;
 /// Nodal stamping helpers for DC/AC analysis.
