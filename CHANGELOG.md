@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Sparse LU with partial pivoting for the `sparse` feature. Sparse MNA solves and AC sweeps use this direct solver instead of converting every matrix to dense storage.
+- ILU(0) preconditioning with structural diagonal matching, used by BiCGSTAB, GMRES, and `BiCgStabSolver`.
+
+### Fixed
+
+- Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.
+- Iterative solvers no longer break down on MNA systems with voltage sources.
+- Transient starts accept a capacitor whose initial voltage already matches a parallel voltage source, and later steps reject singular or residual-inconsistent factorizations.
+- Reverse Cuthill-McKee continues BFS on disconnected components.
+- Biot-Savart quadrature with `samples = 0` uses one midpoint sample. Lossless material response at DC stays finite. N-port DC stamps use the nearest S-parameter sample. Vector fitting matches poles by nearest unused eigenvalue.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
