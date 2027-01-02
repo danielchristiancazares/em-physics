@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The transient solver samples voltage sources only at or after t=0. A constant voltage now gives zero initial capacitor current.
+- The solver initializes independent capacitor voltages in one solve and checks for redundant constraints when needed.
+- Transient runs reject nonfinite source values and other invalid stamps at every step, including when the solver reuses a factorization.
 - Drude permittivity now uses the crate `e^{+jwt}` convention, so conductivity is positive and the DC limit is `eps0 * wp^2 / gamma`.
 - Transient starts accept redundant capacitor constraints such as parallel capacitors, consistent capacitor loops, and mixed independent branches.
 - Trapezoidal integration takes a backward Euler first step so a capacitor held by a voltage source does not ring.
@@ -31,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Sparse ordering helpers reject invalid permutations and non-square matrices instead of panicking.
 - Switch impedance rejects negative or nonfinite on/off resistances, matching the resistor model.
 - Transmission-line `to_twoport` and `input_impedance` reject negative or nonfinite RLGC parameters.
-- Transient t=0 source derivatives stay accurate for fast sources by shrinking the finite-difference step.
+- The transient solver adapts the step it uses to estimate initial currents for fast voltage sources.
 - Single-layer BEM potential and field evaluation reject a charge vector whose length does not match the panel list.
 - N-port `s_at` returns an error when frequency samples have no matching S matrix.
 - Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.

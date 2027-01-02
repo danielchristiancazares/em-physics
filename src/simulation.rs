@@ -319,15 +319,30 @@ impl MnaTransientEngine {
         capacitors: &[CapacitorElem],
         inductors: &[InductorElem],
     ) -> Result<InitialTransientState, SimulationError> {
-        // Stamp only an independent subset of capacitor IC constraints. Parallel
-        // capacitors, capacitor loops, and capacitors across voltage sources
-        // otherwise overconstrain the initial MNA system.
         let incompatible = || {
             SimulationError::InvalidConfig(
                 "singular initial circuit or incompatible initial conditions".into(),
             )
         };
-        let mut stamped = vec![false; capacitors.len()];
+        let matches_initial_voltages = |voltages: &DVector<Complex<Scalar>>| {
+            capacitors.iter().all(|capacitor| {
+                Self::ic_matches(
+                    Self::capacitor_voltage(voltages, capacitor),
+                    capacitor.v_prev,
+                )
+            })
+        };
+        // Independent capacitor voltages need only one factorization.
+        let mut stamped = vec![true; capacitors.len()];
+        if let Some(state) = self.solve_with_cap_stamps(capacitors, inductors, &stamped)
+            && matches_initial_voltages(&state.0)
+        {
+            return Ok(state);
+        }
+
+        // Parallel capacitors, loops and voltage sources can make constraints
+        // redundant. Search for an independent subset in those cases.
+        stamped.fill(false);
         loop {
             if let Some(state) = self.solve_with_cap_stamps(capacitors, inductors, &stamped) {
                 let (voltages, currents, cap_currents, currents_complete) = state;
@@ -342,12 +357,7 @@ impl MnaTransientEngine {
                     stamped[idx] = true;
                     continue;
                 }
-                if capacitors.iter().all(|capacitor| {
-                    Self::ic_matches(
-                        Self::capacitor_voltage(&voltages, capacitor),
-                        capacitor.v_prev,
-                    )
-                }) {
+                if matches_initial_voltages(&voltages) {
                     if !currents_complete
                         && !capacitors.is_empty()
                         && let Some((recovered_currents, recovered_caps)) =
@@ -368,20 +378,20 @@ impl MnaTransientEngine {
         }
     }
 
-    fn source_derivative(source: &VoltageSourceElem, time: Scalar) -> Scalar {
-        let central = |eps: Scalar| {
-            let plus = (source.value_fn)(time + eps);
-            let minus = (source.value_fn)(time - eps);
-            (plus - minus) / (2.0 * eps)
+    fn initial_source_derivative(source: &VoltageSourceElem) -> Scalar {
+        // Second-order forward difference at t = 0. Subtract the initial
+        // voltage first so a constant source gives exactly zero slope.
+        let initial = (source.value_fn)(0.0);
+        let estimate = |eps: Scalar| {
+            let first = (source.value_fn)(eps) - initial;
+            let second = (source.value_fn)(2.0 * eps) - initial;
+            4.0f64.mul_add(first, -second) / (2.0 * eps)
         };
-        // Start from a microsecond-scale step and shrink until the estimate
-        // stabilizes. A fixed 1 ps step loses accuracy for 100 GHz sources,
-        // while an overly small step loses digits on large DC offsets.
         // Start from a step small enough for 100 GHz sources, then grow while
         // the estimate stays consistent. Growing reduces cancellation on large
         // DC offsets without aliasing a fast sinusoid.
         let mut eps = 1.0e-14;
-        let mut best = central(eps);
+        let mut best = estimate(eps);
         if !best.is_finite() {
             return best;
         }
@@ -390,7 +400,7 @@ impl MnaTransientEngine {
             if larger_eps > 1.0e-6 {
                 break;
             }
-            let larger = central(larger_eps);
+            let larger = estimate(larger_eps);
             if !larger.is_finite() {
                 break;
             }
@@ -434,7 +444,7 @@ impl MnaTransientEngine {
             deriv.stamp_resistor(capacitor.a, capacitor.b, capacitor.capacitance.recip());
         }
         for source in &self.voltage_sources {
-            let slope = Self::source_derivative(source, 0.0);
+            let slope = Self::initial_source_derivative(source);
             if !slope.is_finite() {
                 return None;
             }
@@ -607,7 +617,9 @@ impl SimulationEngine for MnaTransientEngine {
                 for l in &inductors {
                     l.companion(method, dt).stamp(&mut mna, l.a, l.b);
                 }
-                let (a, b) = mna.system_matrix_and_rhs();
+                let (a, b) = mna.checked_system().map_err(|_| {
+                    SimulationError::InvalidConfig(format!("invalid stamp at step {step}"))
+                })?;
                 if step == 2
                     && (matches!(self.integrator, TimeIntegrator::Bdf2)
                         || (matches!(self.integrator, TimeIntegrator::Trapezoidal)
@@ -621,10 +633,10 @@ impl SimulationEngine for MnaTransientEngine {
                         "singular circuit at step {step}"
                     )));
                 }
-                let x = lu.solve(&b).ok_or_else(|| {
+                let x = lu.solve(b).ok_or_else(|| {
                     SimulationError::InvalidConfig(format!("singular circuit at step {step}"))
                 })?;
-                let residual = &a * &x - &b;
+                let residual = a * &x - b;
                 if residual.norm() > 1e-8 * b.norm().max(1.0) {
                     return Err(SimulationError::InvalidConfig(format!(
                         "inconsistent circuit solve at step {step}"
@@ -933,5 +945,82 @@ mod tests {
             Duration::from_micros(10),
         );
         assert!(engine.run(&config).is_err());
+    }
+
+    #[test]
+    fn constant_source_draws_no_capacitor_current_from_start() {
+        // For a held voltage, i = C dV/dt = 0, including at t = 0+.
+        const VOLTAGE: f64 = 0.7;
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Trapezoidal);
+        engine.add_voltage_source(Some(0), None, |t| {
+            assert!(t >= 0.0, "source sampled before the simulation started");
+            VOLTAGE
+        });
+        engine.add_capacitor(Some(0), None, 1e-6, VOLTAGE);
+        let config =
+            SimulationConfig::time("step", Duration::from_micros(50), Duration::from_micros(10));
+        engine.run(&config).expect("held step source");
+        let waveform = engine.waveform();
+        for (voltage, current) in waveform.node_voltages.iter().zip(&waveform.source_currents) {
+            approx::assert_relative_eq!(voltage[0], VOLTAGE, epsilon = 1e-12);
+            approx::assert_relative_eq!(current[0], 0.0, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn independent_capacitors_sample_the_initial_current_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let n = 8;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = MnaTransientEngine::new(n, TimeIntegrator::Trapezoidal);
+        for node in 0..n {
+            engine.add_resistor(Some(node), None, 1000.0);
+            engine.add_capacitor(Some(node), None, 1e-6, (node + 1) as f64);
+        }
+        let source_calls = Arc::clone(&calls);
+        engine.add_current_source(Some(0), None, move |_| {
+            source_calls.fetch_add(1, Ordering::Relaxed);
+            0.0
+        });
+        let config = SimulationConfig::time("init", Duration::ZERO, Duration::from_micros(10));
+        engine.run(&config).expect("independent capacitor ICs");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let waveform = engine.waveform();
+        assert_eq!(waveform.len(), 1);
+        for node in 0..n {
+            approx::assert_relative_eq!(
+                waveform.node_voltages[0][node],
+                (node + 1) as f64,
+                epsilon = 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn nonfinite_current_source_after_start_is_rejected() {
+        // Exercise both the first step and a later step that reuses the LU factors.
+        for (last_valid_time, bad) in [(0.0, f64::NAN), (15e-6, f64::INFINITY)] {
+            let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Trapezoidal);
+            engine.add_resistor(Some(0), None, 1000.0);
+            engine.add_current_source(
+                Some(0),
+                None,
+                move |t| {
+                    if t <= last_valid_time { 0.0 } else { bad }
+                },
+            );
+            let config = SimulationConfig::time(
+                "nonfinite",
+                Duration::from_micros(30),
+                Duration::from_micros(10),
+            );
+            assert!(matches!(
+                engine.run(&config),
+                Err(SimulationError::InvalidConfig(_))
+            ));
+            assert!(engine.waveform().is_empty());
+        }
     }
 }

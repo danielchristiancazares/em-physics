@@ -216,6 +216,11 @@ pub struct SolveReport {
     pub notes: Vec<String>,
 }
 
+type MnaSystemRef<'a> = (&'a DMatrix<Complex<Scalar>>, &'a DVector<Complex<Scalar>>);
+
+#[derive(Debug)]
+pub(crate) struct InvalidStamp;
+
 /// Modified Nodal Analysis (MNA) builder supporting voltage sources and VCVS/VCCS.
 pub struct MnaBuilder {
     n: usize,
@@ -441,26 +446,25 @@ impl MnaBuilder {
     #[must_use]
     pub fn solve_with_report(&self) -> (Option<DVector<Complex<Scalar>>>, SolveReport) {
         let mut report = SolveReport::default();
-        if self.invalid {
+        let Ok((matrix, rhs)) = self.checked_system() else {
             report
                 .notes
                 .push("invalid stamp: out-of-range node, source index, or passive value".into());
             return (None, report);
-        }
+        };
         // Detect floating nodes: rows in the node block with near-zero coefficients.
         let n = self.n;
         for i in 0..n {
             let mut row_norm = 0.0;
             for j in 0..(self.n + self.m) {
-                let v = self.a[(i, j)];
-                row_norm += v.norm();
+                row_norm += matrix[(i, j)].norm();
             }
             if row_norm == 0.0 {
                 report.floating_nodes.push(i);
             }
         }
 
-        let solved = crate::circuits::linsolve::solve_dense_lu(&self.a, &self.b);
+        let solved = crate::circuits::linsolve::solve_dense_lu(matrix, rhs);
         if let Some((_, cond)) = &solved {
             report.cond_estimate = *cond;
         }
@@ -525,9 +529,17 @@ impl MnaBuilder {
         (v, i)
     }
 
-    /// Returns a clone of the system matrix and RHS.
+    /// Returns a clone of the system matrix and RHS without validating stamps.
     pub fn system_matrix_and_rhs(&self) -> (DMatrix<Complex<Scalar>>, DVector<Complex<Scalar>>) {
         (self.a.clone(), self.b.clone())
+    }
+
+    /// Borrows the assembled system for a direct solve or a reused factorization.
+    pub(crate) const fn checked_system(&self) -> Result<MnaSystemRef<'_>, InvalidStamp> {
+        if self.invalid {
+            return Err(InvalidStamp);
+        }
+        Ok((&self.a, &self.b))
     }
 
     /// Current-controlled current source (CCCS). Output from `op` to `on` equals `alpha * i_k`.
