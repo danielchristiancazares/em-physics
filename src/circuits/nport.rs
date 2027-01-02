@@ -898,6 +898,20 @@ mod tests {
     }
 
     #[test]
+    fn three_port_touchstone_uses_row_major_order() {
+        let net = read_touchstone(
+            "# Hz S RI R 50\n1  11 0  12 0  13 0  21 0  22 0  23 0  31 0  32 0  33 0\n",
+        )
+        .unwrap();
+        let s = net.s_at(1.0).unwrap();
+        assert_eq!(net.port_count, 3);
+        assert_relative_eq!(s[(0, 1)].re, 12.0);
+        assert_relative_eq!(s[(1, 0)].re, 21.0);
+        assert_relative_eq!(s[(2, 0)].re, 31.0);
+        assert_relative_eq!(s[(0, 2)].re, 13.0);
+    }
+
+    #[test]
     fn stamp_rejects_out_of_range_port_nodes() {
         let net = read_touchstone("# Hz S RI R 50\n1 0 0").unwrap();
         let mut mna = MnaBuilder::new(1);

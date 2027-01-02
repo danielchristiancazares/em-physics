@@ -79,7 +79,7 @@ fn main() -> Result<(), SimulationError> {
   nodes before stamping. Out-of-range nodes mark the system invalid and the
   solve returns `None` instead of panicking. A positive current source injects
   current into its first node. The SPICE importer converts the opposite SPICE
-  convention.
+  convention. Switch on and off resistances must be finite and non-negative.
 - The nodal builders approximate zero ohms, zero inductance, and DC inductors
   with 10¹² S. Merge nodes for an ideal wire. Passive R, L and C values must
   be finite and non-negative. Check `report.success` before using an AC
@@ -102,8 +102,9 @@ fn main() -> Result<(), SimulationError> {
   self-term. Far-field Laplace potentials follow `1/(4 π r)`. Charge vectors
   must match the panel count.
 - Logarithmic sweeps need finite positive frequency bounds. A nonpositive
-  bound yields an empty sweep. Transmission-line length must be finite and
-  nonnegative; otherwise `to_twoport` and `input_impedance` return `None`.
+  bound yields an empty sweep. Transmission-line length and RLGC parameters
+  must be finite and nonnegative; otherwise `to_twoport` and `input_impedance`
+  return `None`.
 
 ## Features
 

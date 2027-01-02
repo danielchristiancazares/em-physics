@@ -54,13 +54,27 @@ impl TransmissionLine {
         Self::new(length_m, RLGC::lossless(l_per_m, c_per_m))
     }
 
+    fn is_physical(&self) -> bool {
+        self.length_m.is_finite()
+            && self.length_m >= 0.0
+            && self.rlgc.r_per_m.is_finite()
+            && self.rlgc.r_per_m >= 0.0
+            && self.rlgc.l_per_m.is_finite()
+            && self.rlgc.l_per_m >= 0.0
+            && self.rlgc.g_per_m.is_finite()
+            && self.rlgc.g_per_m >= 0.0
+            && self.rlgc.c_per_m.is_finite()
+            && self.rlgc.c_per_m >= 0.0
+    }
+
     /// Returns ABCD two-port for angular frequency `omega`.
     ///
-    /// A negative or nonfinite length is not a physical line, so this returns
-    /// `None` instead of a matrix that conversions could treat as valid.
+    /// A negative or nonfinite length or RLGC parameter is not a physical line,
+    /// so this returns `None` instead of a matrix that conversions could treat
+    /// as valid.
     #[must_use]
     pub fn to_twoport(&self, omega: Scalar) -> Option<TwoPort> {
-        if !self.length_m.is_finite() || self.length_m < 0.0 {
+        if !self.is_physical() {
             return None;
         }
         // γ = sqrt((R + jωL)(G + jωC)); Zc = sqrt((R + jωL)/(G + jωC))
@@ -104,10 +118,10 @@ impl TransmissionLine {
 impl TransmissionLine {
     /// Input impedance with load `z_load` at angular frequency `omega`.
     ///
-    /// Returns `None` when the length is negative or nonfinite.
+    /// Returns `None` when the length or an RLGC parameter is negative or nonfinite.
     #[must_use]
     pub fn input_impedance(&self, omega: Scalar, z_load: C) -> Option<C> {
-        if !self.length_m.is_finite() || self.length_m < 0.0 {
+        if !self.is_physical() {
             return None;
         }
         let j = C::new(0.0, 1.0);
@@ -133,7 +147,7 @@ impl TransmissionLine {
 
     /// Reflection coefficient at port 1 for real reference impedance `z0` and load `z_load`.
     ///
-    /// Returns `None` when the length is negative or nonfinite.
+    /// Returns `None` when the length or an RLGC parameter is negative or nonfinite.
     #[must_use]
     pub fn reflection_at_port1(&self, omega: Scalar, z0: Scalar, z_load: C) -> Option<C> {
         let zin = self.input_impedance(omega, z_load)?;
@@ -211,5 +225,13 @@ mod tests {
             tl.input_impedance(2.0 * std::f64::consts::PI * 1.0e9, C::new(50.0, 0.0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn negative_inductance_is_rejected() {
+        let tl = TransmissionLine::lossless(0.1, -250e-9, 100e-12);
+        let omega = 2.0 * std::f64::consts::PI * 1.0e9;
+        assert!(tl.to_twoport(omega).is_none());
+        assert!(tl.input_impedance(omega, C::new(50.0, 0.0)).is_none());
     }
 }

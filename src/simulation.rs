@@ -743,6 +743,31 @@ mod tests {
         assert!(output.is_empty());
     }
 
+    #[test]
+    fn vsource_current_csv_writes_stamp_order_samples() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Bdf1);
+        engine.add_voltage_source(Some(0), None, |_| 1.0);
+        engine.add_resistor(Some(0), None, 1000.0);
+        engine
+            .run(&SimulationConfig::time(
+                "csv",
+                Duration::from_micros(20),
+                Duration::from_micros(10),
+            ))
+            .unwrap();
+        let mut output = Vec::new();
+        write_transient_vsource_current_csv(&mut output, engine.waveform(), 0).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("time,current"));
+        let first = lines.next().unwrap();
+        let current: f64 = first.split(',').nth(1).unwrap().parse().unwrap();
+        assert!((current + 1.0e-3).abs() < 1e-12);
+        assert!(
+            write_transient_vsource_current_csv(&mut Vec::new(), engine.waveform(), 9).is_err()
+        );
+    }
+
     struct DummyEngine;
 
     impl SimulationEngine for DummyEngine {
