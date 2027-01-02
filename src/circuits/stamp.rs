@@ -25,10 +25,53 @@ impl AcContext {
     }
 }
 
+/// Finite conductance used for ideal shorts, matching the DC inductor model.
+pub(crate) const SHORT_CONDUCTANCE: Scalar = 1.0e12;
+
+pub(crate) const fn node_in_range(node: Node, node_count: usize) -> bool {
+    match node {
+        Some(index) => index < node_count,
+        None => true,
+    }
+}
+
+pub(crate) fn resistance_conductance(resistance: Scalar) -> Option<Scalar> {
+    if !resistance.is_finite() || resistance < 0.0 {
+        None
+    } else if resistance == 0.0 {
+        Some(SHORT_CONDUCTANCE)
+    } else {
+        Some(resistance.recip())
+    }
+}
+
+pub(crate) fn capacitor_admittance(capacitance: Scalar, ctx: AcContext) -> Option<Complex<Scalar>> {
+    if !capacitance.is_finite() || capacitance < 0.0 || !ctx.omega.is_finite() {
+        return None;
+    }
+    if ctx.omega == 0.0 || capacitance == 0.0 {
+        Some(Complex::new(0.0, 0.0))
+    } else {
+        Some(Complex::new(0.0, ctx.omega * capacitance))
+    }
+}
+
+pub(crate) fn inductor_admittance(inductance: Scalar, ctx: AcContext) -> Option<Complex<Scalar>> {
+    if !inductance.is_finite() || inductance < 0.0 || !ctx.omega.is_finite() {
+        return None;
+    }
+    if ctx.omega == 0.0 || inductance == 0.0 {
+        Some(Complex::new(SHORT_CONDUCTANCE, 0.0))
+    } else {
+        Some(Complex::new(0.0, -1.0 / (ctx.omega * inductance)))
+    }
+}
+
 /// Builder for nodal analysis systems using element stamping.
 pub struct NodalBuilder {
     y: AdmittanceMatrix,
     i: CurrentVector,
+    invalid: bool,
 }
 
 impl NodalBuilder {
@@ -38,6 +81,24 @@ impl NodalBuilder {
         Self {
             y: DMatrix::zeros(node_count, node_count),
             i: DVector::zeros(node_count),
+            invalid: false,
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        self.y.nrows()
+    }
+
+    fn reject_nodes(&mut self, nodes: &[Node]) -> bool {
+        if nodes
+            .iter()
+            .copied()
+            .all(|node| node_in_range(node, self.node_count()))
+        {
+            false
+        } else {
+            self.invalid = true;
+            true
         }
     }
 
@@ -46,38 +107,59 @@ impl NodalBuilder {
     }
 
     /// Stamps a resistor of resistance `r` between nodes `a` and `b`.
+    ///
+    /// Zero resistance is stamped as a finite short. Negative or nonfinite
+    /// values, and node indices outside the allocated range, mark the system
+    /// invalid so a later solve returns `None`.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        // Use the same finite short approximation as a DC inductor.
-        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
-        self.stamp_admittance(a, b, g);
+        if self.reject_nodes(&[a, b]) {
+            return;
+        }
+        let Some(g) = resistance_conductance(r) else {
+            self.invalid = true;
+            return;
+        };
+        self.stamp_admittance(a, b, Complex::new(g, 0.0));
     }
 
     /// Stamps a capacitor between nodes `a` and `b` for AC with `omega`.
+    ///
+    /// Zero capacitance is an open circuit. Negative or nonfinite values mark
+    /// the system invalid.
     pub fn stamp_capacitor(&mut self, a: Node, b: Node, c: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
-            // Open circuit at DC: no stamp
+        if self.reject_nodes(&[a, b]) {
             return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = j * (ctx.omega * c);
-        self.stamp_admittance(a, b, y);
+        let Some(y) = capacitor_admittance(c, ctx) else {
+            self.invalid = true;
+            return;
+        };
+        if y != Complex::new(0.0, 0.0) {
+            self.stamp_admittance(a, b, y);
+        }
     }
 
     /// Stamps an inductor between nodes `a` and `b` for AC with `omega`.
+    ///
+    /// Zero inductance is stamped as a finite short at every frequency.
+    /// Negative or nonfinite values mark the system invalid.
     pub fn stamp_inductor(&mut self, a: Node, b: Node, l: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
-            // Short circuit at DC: model as very large conductance
-            let g = Complex::new(1.0e12, 0.0);
-            self.stamp_admittance(a, b, g);
+        if self.reject_nodes(&[a, b]) {
             return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = -j / (ctx.omega * l);
+        let Some(y) = inductor_admittance(l, ctx) else {
+            self.invalid = true;
+            return;
+        };
         self.stamp_admittance(a, b, y);
     }
 
     /// Stamps a current source `i` injected at `pos` and withdrawn at `neg`.
     pub fn stamp_current_source(&mut self, pos: Node, neg: Node, i: Complex<Scalar>) {
+        if self.reject_nodes(&[pos, neg]) || !i.is_finite() {
+            self.invalid = true;
+            return;
+        }
         if let Some(p) = Self::idx(pos) {
             self.i[p] += i;
         }
@@ -108,8 +190,12 @@ impl NodalBuilder {
     /// Finalizes the builder into a `NodalAnalysis` system.
     #[must_use]
     pub fn build(self) -> NodalAnalysis {
+        let mut admittance = self.y;
+        if self.invalid && !admittance.is_empty() {
+            admittance[(0, 0)] = Complex::new(Scalar::NAN, 0.0);
+        }
         NodalAnalysis {
-            admittance: self.y,
+            admittance,
             current: self.i,
         }
     }
@@ -136,6 +222,7 @@ pub struct MnaBuilder {
     a: DMatrix<Complex<Scalar>>, // system matrix (n+m) x (n+m)
     b: DVector<Complex<Scalar>>, // rhs
     m: usize,                    // number of extra variables (currents)
+    invalid: bool,
 }
 
 impl MnaBuilder {
@@ -147,6 +234,34 @@ impl MnaBuilder {
             a: DMatrix::zeros(node_count, node_count),
             b: DVector::zeros(node_count),
             m: 0,
+            invalid: false,
+        }
+    }
+
+    fn reject_nodes(&mut self, nodes: &[Node]) -> bool {
+        if nodes
+            .iter()
+            .copied()
+            .all(|node| node_in_range(node, self.n))
+        {
+            false
+        } else {
+            self.invalid = true;
+            true
+        }
+    }
+
+    fn stamp_admittance(&mut self, a: Node, b: Node, y: Complex<Scalar>) {
+        match (Self::node_index(a), Self::node_index(b)) {
+            (Some(i), Some(j)) => {
+                self.a[(i, i)] += y;
+                self.a[(j, j)] += y;
+                self.a[(i, j)] -= y;
+                self.a[(j, i)] -= y;
+            }
+            (Some(i), None) => self.a[(i, i)] += y,
+            (None, Some(j)) => self.a[(j, j)] += y,
+            (None, None) => {}
         }
     }
 
@@ -178,24 +293,27 @@ impl MnaBuilder {
     }
 
     /// Stamps a resistor `r` between nodes `a` and `b`.
+    ///
+    /// Zero resistance is stamped as a finite short. Negative or nonfinite
+    /// values, and node indices outside the allocated range, mark the system
+    /// invalid so [`Self::solve`] returns `None`.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        // Use the same finite short approximation as a DC inductor.
-        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
-        match (Self::node_index(a), Self::node_index(b)) {
-            (Some(i), Some(j)) => {
-                self.a[(i, i)] += g;
-                self.a[(j, j)] += g;
-                self.a[(i, j)] -= g;
-                self.a[(j, i)] -= g;
-            }
-            (Some(i), None) => self.a[(i, i)] += g,
-            (None, Some(j)) => self.a[(j, j)] += g,
-            (None, None) => {}
+        if self.reject_nodes(&[a, b]) {
+            return;
         }
+        let Some(g) = resistance_conductance(r) else {
+            self.invalid = true;
+            return;
+        };
+        self.stamp_admittance(a, b, Complex::new(g, 0.0));
     }
 
     /// Stamps a current source `i` injected at `pos` and withdrawn at `neg`.
     pub fn stamp_current_source(&mut self, pos: Node, neg: Node, i: Complex<Scalar>) {
+        if self.reject_nodes(&[pos, neg]) || !i.is_finite() {
+            self.invalid = true;
+            return;
+        }
         if let Some(p) = Self::node_index(pos) {
             self.b[p] += i;
         }
@@ -210,6 +328,10 @@ impl MnaBuilder {
         let k = self.m; // new source index
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[pos, neg]) || !v.is_finite() {
+            self.invalid = true;
+            return k;
+        }
 
         // KCL coupling columns
         if let Some(p) = Self::node_index(pos) {
@@ -228,6 +350,10 @@ impl MnaBuilder {
 
     /// Voltage-controlled current source (VCCS). Injects `g*(v_cp - v_cn)` from `op` to `on`.
     pub fn stamp_vccs(&mut self, op: Node, on: Node, cp: Node, cn: Node, g: Scalar) {
+        if self.reject_nodes(&[op, on, cp, cn]) || !g.is_finite() {
+            self.invalid = true;
+            return;
+        }
         let g = Complex::new(g, 0.0);
         // Row for op: move injection g*(vcp - vcn) to LHS: -g*vcp + g*vcn
         if let Some(o) = Self::node_index(op) {
@@ -255,6 +381,10 @@ impl MnaBuilder {
         let k = self.m;
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[op, on, cp, cn]) || !mu.is_finite() {
+            self.invalid = true;
+            return k;
+        }
         let mu = Complex::new(mu, 0.0);
 
         if let Some(p) = Self::node_index(op) {
@@ -276,61 +406,47 @@ impl MnaBuilder {
     }
 
     /// Stamps a capacitor between nodes for AC.
+    ///
+    /// Zero capacitance is an open circuit. Negative or nonfinite values mark
+    /// the system invalid.
     pub fn stamp_capacitor(&mut self, a: Node, b: Node, cval: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
+        if self.reject_nodes(&[a, b]) {
             return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = j * (ctx.omega * cval);
-        match (Self::node_index(a), Self::node_index(b)) {
-            (Some(i), Some(jn)) => {
-                self.a[(i, i)] += y;
-                self.a[(jn, jn)] += y;
-                self.a[(i, jn)] -= y;
-                self.a[(jn, i)] -= y;
-            }
-            (Some(i), None) => self.a[(i, i)] += y,
-            (None, Some(jn)) => self.a[(jn, jn)] += y,
-            (None, None) => {}
+        let Some(y) = capacitor_admittance(cval, ctx) else {
+            self.invalid = true;
+            return;
+        };
+        if y != Complex::new(0.0, 0.0) {
+            self.stamp_admittance(a, b, y);
         }
     }
 
     /// Stamps an inductor between nodes for AC.
+    ///
+    /// Zero inductance is stamped as a finite short at every frequency.
+    /// Negative or nonfinite values mark the system invalid.
     pub fn stamp_inductor(&mut self, a: Node, b: Node, lval: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
-            let g = Complex::new(1.0e12, 0.0);
-            match (Self::node_index(a), Self::node_index(b)) {
-                (Some(i), Some(j)) => {
-                    self.a[(i, i)] += g;
-                    self.a[(j, j)] += g;
-                    self.a[(i, j)] -= g;
-                    self.a[(j, i)] -= g;
-                }
-                (Some(i), None) => self.a[(i, i)] += g,
-                (None, Some(j)) => self.a[(j, j)] += g,
-                (None, None) => {}
-            }
+        if self.reject_nodes(&[a, b]) {
             return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = -j / (ctx.omega * lval);
-        match (Self::node_index(a), Self::node_index(b)) {
-            (Some(i), Some(jn)) => {
-                self.a[(i, i)] += y;
-                self.a[(jn, jn)] += y;
-                self.a[(i, jn)] -= y;
-                self.a[(jn, i)] -= y;
-            }
-            (Some(i), None) => self.a[(i, i)] += y,
-            (None, Some(jn)) => self.a[(jn, jn)] += y,
-            (None, None) => {}
-        }
+        let Some(y) = inductor_admittance(lval, ctx) else {
+            self.invalid = true;
+            return;
+        };
+        self.stamp_admittance(a, b, y);
     }
 
     /// Solves the MNA system and returns diagnostics.
     #[must_use]
     pub fn solve_with_report(&self) -> (Option<DVector<Complex<Scalar>>>, SolveReport) {
         let mut report = SolveReport::default();
+        if self.invalid {
+            report
+                .notes
+                .push("invalid stamp: out-of-range node, source index, or passive value".into());
+            return (None, report);
+        }
         // Detect floating nodes: rows in the node block with near-zero coefficients.
         let n = self.n;
         for i in 0..n {
@@ -380,8 +496,10 @@ impl MnaBuilder {
     /// simple two-node admittance patterns.
     pub fn add_matrix_entry(&mut self, i: usize, j: usize, value: Complex<Scalar>) {
         let dim = self.n + self.m;
-        if i < dim && j < dim {
+        if i < dim && j < dim && value.is_finite() {
             self.a[(i, j)] += value;
+        } else {
+            self.invalid = true;
         }
     }
 
@@ -415,6 +533,10 @@ impl MnaBuilder {
     /// Current-controlled current source (CCCS). Output from `op` to `on` equals `alpha * i_k`.
     /// `ctrl_k` is the index returned by stamping a (dependent or independent) voltage source.
     pub fn stamp_cccs(&mut self, op: Node, on: Node, ctrl_k: usize, alpha: Scalar) {
+        if self.reject_nodes(&[op, on]) || ctrl_k >= self.m || !alpha.is_finite() {
+            self.invalid = true;
+            return;
+        }
         let a = Complex::new(alpha, 0.0);
         let col = self.k_idx(ctrl_k);
         if let Some(o) = Self::node_index(op) {
@@ -431,6 +553,10 @@ impl MnaBuilder {
         let k = self.m;
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[op, on]) || ctrl_k >= k || !mu.is_finite() {
+            self.invalid = true;
+            return k;
+        }
 
         // KCL coupling for the new source current
         if let Some(p) = Self::node_index(op) {
@@ -471,6 +597,20 @@ mod tests {
         let na = b.build();
         let v = na.solve().unwrap();
         assert_relative_eq!(v[0].re, 1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn nodal_zero_inductance_and_invalid_stamps() {
+        let mut short = NodalBuilder::new(1);
+        short.stamp_inductor(Some(0), None, 0.0, AcContext { omega: 1.0 });
+        short.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        let v = short.build().solve().expect("L=0 nodal short");
+        assert_relative_eq!(v[0].re, 0.0, epsilon = 1e-9);
+
+        let mut invalid = NodalBuilder::new(1);
+        invalid.stamp_capacitor(Some(4), None, 1e-6, AcContext { omega: 1.0 });
+        invalid.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        assert!(invalid.build().solve().is_none());
     }
 }
 
@@ -540,5 +680,31 @@ mod tests_mna {
         let (x, _r) = mna.solve_with_report();
         let x = x.expect("solution");
         assert_relative_eq!(x[1].re, 1.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn zero_inductance_is_a_short_at_ac() {
+        let mut mna = MnaBuilder::new(2);
+        mna.stamp_voltage_source(Some(0), None, Complex::new(1.0, 0.0));
+        mna.stamp_inductor(Some(0), Some(1), 0.0, AcContext { omega: 1.0e3 });
+        mna.stamp_resistor(Some(1), None, 10.0);
+        let x = mna.solve().expect("L=0 AC short");
+        assert_relative_eq!(x[0].re, 1.0, epsilon = 1e-9);
+        assert_relative_eq!(x[1].re, 1.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn negative_passives_and_out_of_range_nodes_fail_without_panic() {
+        let mut negative = MnaBuilder::new(1);
+        negative.stamp_resistor(Some(0), None, -10.0);
+        negative.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        assert!(negative.solve().is_none());
+
+        let mut oob = MnaBuilder::new(1);
+        oob.stamp_resistor(Some(3), None, 10.0);
+        oob.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        let (sol, report) = oob.solve_with_report();
+        assert!(sol.is_none());
+        assert!(!report.success);
     }
 }

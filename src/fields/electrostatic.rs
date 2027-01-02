@@ -99,4 +99,14 @@ mod tests {
         let ref_val = 1.0 / (4.0 * std::f64::consts::PI * VACUUM_PERMITTIVITY) * 1.0e-9;
         assert_relative_eq!(phi, ref_val, max_relative = 1.0e-12);
     }
+
+    #[test]
+    fn uniform_patch_field_matches_collapsed_point_charge() {
+        let field =
+            electric_field_from_uniform_patch(R3::new(0.0, 0.0, 1.0), R3::zeros(), 1.0, 1.0e-9);
+        let expected = 1.0 / (4.0 * std::f64::consts::PI * VACUUM_PERMITTIVITY) * 1.0e-9;
+        assert_relative_eq!(field.x, 0.0, epsilon = 1.0e-18);
+        assert_relative_eq!(field.y, 0.0, epsilon = 1.0e-18);
+        assert_relative_eq!(field.z, expected, max_relative = 1.0e-12);
+    }
 }

@@ -37,13 +37,31 @@ pub type Permutation = Vec<usize>;
 ///
 /// For a symmetric matrix, the adjacency graph has an edge (i,j) if A[i,j] ≠ 0.
 /// For nonsymmetric matrices, we use the pattern of A + A^T.
+fn is_square(matrix: &CscMatrix<Complex<Scalar>>) -> bool {
+    matrix.nrows() == matrix.ncols()
+}
+
+fn is_permutation(n: usize, perm: &Permutation) -> bool {
+    if perm.len() != n {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    for &index in perm {
+        if index >= n || seen[index] {
+            return false;
+        }
+        seen[index] = true;
+    }
+    true
+}
+
 fn build_adjacency(matrix: &CscMatrix<Complex<Scalar>>) -> Vec<Vec<usize>> {
     let n = matrix.nrows();
     let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
 
     // Add edges from matrix pattern
     for (row, col, _val) in matrix.triplet_iter() {
-        if row != col {
+        if row != col && row < n && col < n {
             adj[row].insert(col);
             adj[col].insert(row); // Symmetrize for undirected graph
         }
@@ -105,12 +123,12 @@ fn find_peripheral_node(adj: &[Vec<usize>]) -> usize {
 /// circuit.stamp_current_source(Some(0),None,1.0.into());
 /// let (matrix,rhs)=circuit.finalize();
 /// let perm = rcm_ordering(&matrix);
-/// let reordered = permute_matrix(&matrix, &perm);
+/// let reordered = permute_matrix(&matrix, &perm).expect("RCM returns a valid permutation");
 /// ```
 pub fn rcm_ordering(matrix: &CscMatrix<Complex<Scalar>>) -> Permutation {
     let n = matrix.nrows();
 
-    if n == 0 {
+    if n == 0 || !is_square(matrix) {
         return vec![];
     }
 
@@ -168,20 +186,31 @@ pub fn rcm_ordering(matrix: &CscMatrix<Complex<Scalar>>) -> Permutation {
     ordering
 }
 
-fn inverse_permutation(perm: &Permutation) -> Permutation {
+fn inverse_permutation(perm: &Permutation) -> Option<Permutation> {
+    if !is_permutation(perm.len(), perm) {
+        return None;
+    }
     let mut positions = vec![0; perm.len()];
     for (new, &old) in perm.iter().enumerate() {
         positions[old] = new;
     }
-    positions
+    Some(positions)
 }
 
 /// Computes the bandwidth of a matrix given a permutation.
 ///
 /// Bandwidth is the largest distance from the diagonal after reordering.
 /// Lower bandwidth indicates better ordering for banded algorithms.
-pub fn compute_bandwidth(matrix: &CscMatrix<Complex<Scalar>>, perm: &Permutation) -> usize {
-    let positions = inverse_permutation(perm);
+/// Returns `None` when the matrix is not square or `perm` is not a permutation
+/// of `0..n`.
+pub fn compute_bandwidth(matrix: &CscMatrix<Complex<Scalar>>, perm: &Permutation) -> Option<usize> {
+    if !is_square(matrix) {
+        return None;
+    }
+    let positions = inverse_permutation(perm)?;
+    if positions.len() != matrix.nrows() {
+        return None;
+    }
     let mut max_bandwidth = 0;
 
     for (row, col, _val) in matrix.triplet_iter() {
@@ -194,20 +223,26 @@ pub fn compute_bandwidth(matrix: &CscMatrix<Complex<Scalar>>, perm: &Permutation
         }
     }
 
-    max_bandwidth
+    Some(max_bandwidth)
 }
 
 /// Applies a permutation to a sparse CSC matrix: P * A * P^T.
 ///
 /// This creates a new matrix where rows and columns are reordered according
-/// to the permutation vector.
+/// to the permutation vector. Returns `None` when the matrix is not square or
+/// `perm` is not a permutation of `0..n`.
 pub fn permute_matrix(
     matrix: &CscMatrix<Complex<Scalar>>,
     perm: &Permutation,
-) -> CscMatrix<Complex<Scalar>> {
+) -> Option<CscMatrix<Complex<Scalar>>> {
+    if !is_square(matrix) {
+        return None;
+    }
     let n = matrix.nrows();
-
-    let inv_perm = inverse_permutation(perm);
+    let inv_perm = inverse_permutation(perm)?;
+    if inv_perm.len() != n {
+        return None;
+    }
 
     // Build permuted matrix using COO
     let mut coo = nalgebra_sparse::coo::CooMatrix::new(n, n);
@@ -218,7 +253,7 @@ pub fn permute_matrix(
         coo.push(new_row, new_col, val);
     }
 
-    CscMatrix::from(&coo)
+    Some(CscMatrix::from(&coo))
 }
 
 /// Ordering strategy selection.
@@ -315,7 +350,7 @@ pub fn apply_ordering(
         }
     };
 
-    let permuted = permute_matrix(matrix, &perm);
+    let permuted = permute_matrix(matrix, &perm).unwrap_or_else(|| matrix.clone());
 
     (permuted, perm, actual_strategy)
 }
@@ -344,11 +379,11 @@ mod tests {
 
         // Natural ordering already has bandwidth 1 for tridiagonal
         let natural_perm: Vec<usize> = (0..n).collect();
-        let natural_bw = compute_bandwidth(&matrix, &natural_perm);
+        let natural_bw = compute_bandwidth(&matrix, &natural_perm).expect("natural perm");
 
         // RCM should maintain or improve
         let rcm_perm = rcm_ordering(&matrix);
-        let rcm_bw = compute_bandwidth(&matrix, &rcm_perm);
+        let rcm_bw = compute_bandwidth(&matrix, &rcm_perm).expect("rcm perm");
 
         assert_eq!(rcm_perm.len(), n);
         assert!(
@@ -362,7 +397,10 @@ mod tests {
         let mut coo = nalgebra_sparse::coo::CooMatrix::new(3, 3);
         coo.push(0, 1, Complex::new(1.0, 0.0));
         // Old rows 0 and 1 move to positions 2 and 0.
-        assert_eq!(compute_bandwidth(&CscMatrix::from(&coo), &vec![1, 2, 0]), 2);
+        assert_eq!(
+            compute_bandwidth(&CscMatrix::from(&coo), &vec![1, 2, 0]),
+            Some(2)
+        );
     }
 
     #[test]
@@ -429,7 +467,8 @@ mod tests {
                 coo
             }),
             &perm,
-        );
+        )
+        .expect("rcm perm");
         assert!(bw <= 2, "disconnected RCM bandwidth {bw}");
     }
 
@@ -446,7 +485,7 @@ mod tests {
 
         // Permutation: [2, 0, 1] (reverse)
         let perm = vec![2, 0, 1];
-        let permuted = permute_matrix(&matrix, &perm);
+        let permuted = permute_matrix(&matrix, &perm).expect("valid perm");
 
         // Verify dimensions preserved
         assert_eq!(permuted.nrows(), 3);
@@ -456,5 +495,27 @@ mod tests {
         let original_nnz = matrix.triplet_iter().count();
         let permuted_nnz = permuted.triplet_iter().count();
         assert_eq!(original_nnz, permuted_nnz);
+    }
+
+    #[test]
+    fn invalid_permutations_and_nonsquare_matrices_are_rejected() {
+        let mut coo = nalgebra_sparse::coo::CooMatrix::new(3, 3);
+        coo.push(0, 1, Complex::new(1.0, 0.0));
+        let matrix = CscMatrix::from(&coo);
+        assert!(compute_bandwidth(&matrix, &vec![0, 1]).is_none());
+        assert!(compute_bandwidth(&matrix, &vec![0, 1, 9]).is_none());
+        assert!(permute_matrix(&matrix, &vec![0, 1]).is_none());
+        assert!(permute_matrix(&matrix, &vec![0, 1, 9]).is_none());
+
+        let mut rect = nalgebra_sparse::coo::CooMatrix::new(2, 3);
+        rect.push(0, 2, Complex::new(1.0, 0.0));
+        let rect = CscMatrix::from(&rect);
+        assert!(rcm_ordering(&rect).is_empty());
+        assert!(compute_bandwidth(&rect, &vec![0, 1]).is_none());
+        assert!(permute_matrix(&rect, &vec![0, 1]).is_none());
+        let (reordered, perm, _) = apply_ordering(&rect, OrderingStrategy::RCM);
+        assert_eq!(reordered.nrows(), 2);
+        assert_eq!(reordered.ncols(), 3);
+        assert!(perm.is_empty());
     }
 }

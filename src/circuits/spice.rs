@@ -100,6 +100,9 @@ impl SpiceCircuit {
                         if fields.next().is_some() {
                             return Err("unexpected component parameter".into());
                         }
+                        if value < 0.0 {
+                            return Err("passive value must be non-negative".into());
+                        }
                         match kind {
                             b'R' => Ok(Element::R { n1, n2, value }),
                             b'C' => Ok(Element::C { n1, n2, value }),
@@ -250,6 +253,9 @@ mod tests {
             "R1 a b NaN",
             "D1 a b diode",
             "I1 a b DC 1 AC bad",
+            "R1 a 0 -10",
+            "C1 a 0 -1n",
+            "L1 a 0 -1u",
         ] {
             assert!(SpiceCircuit::parse(card).is_err());
         }

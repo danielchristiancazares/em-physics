@@ -11,9 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Sparse LU with partial pivoting for the `sparse` feature. Sparse MNA solves and AC sweeps use this direct solver instead of converting every matrix to dense storage.
 - ILU(0) preconditioning with structural diagonal matching, used by BiCGSTAB, GMRES, and `BiCgStabSolver`.
+- Baseline dense LU now rejects nonfinite right-hand sides and residual-inconsistent solutions, matching the sparse LU checks.
 
 ### Fixed
 
+- Drude permittivity now uses the crate `e^{+jwt}` convention, so conductivity is positive and the DC limit is `eps0 * wp^2 / gamma`.
+- Transient starts accept redundant capacitor constraints such as parallel capacitors, consistent capacitor loops, and mixed independent branches.
+- Trapezoidal integration takes a backward Euler first step so a capacitor held by a voltage source does not ring.
+- A zero electric-field direction stays finite instead of normalizing to NaN.
+- AC inductor stamps treat `L=0` as a finite short instead of a nonfinite admittance.
+- Stamp helpers reject negative or nonfinite R/L/C values and out-of-range nodes without panicking; a later solve returns `None`.
+- Transient t=0 source and capacitor currents are recovered from the consistent initial derivatives when a capacitor IC stamp is omitted.
+- N-port stamps reject port nodes outside the allocated MNA system.
+- `logspace_hz` returns an empty sweep instead of panicking when a bound is not positive.
+- Passivity helpers return an error for an out-of-range frequency index instead of panicking.
+- A negative transmission-line length no longer produces the inverse-line ABCD matrix.
+- Negative or nonfinite transmission-line lengths return `None` from `to_twoport` and `input_impedance`, and nonfinite ABCD matrices no longer convert to Z or Y parameters.
+- `check_passivity` no longer panics when frequency samples have no matching S matrices.
+- Sparse ordering helpers reject invalid permutations and non-square matrices instead of panicking.
+- Switch impedance rejects negative or nonfinite on/off resistances, matching the resistor model.
+- Transmission-line `to_twoport` and `input_impedance` reject negative or nonfinite RLGC parameters.
+- Transient t=0 source derivatives stay accurate for fast sources by shrinking the finite-difference step.
+- Single-layer BEM potential and field evaluation reject a charge vector whose length does not match the panel list.
+- N-port `s_at` returns an error when frequency samples have no matching S matrix.
 - Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.
 - Iterative solvers no longer break down on MNA systems with voltage sources.
 - Transient starts accept a capacitor whose initial voltage already matches a parallel voltage source, and later steps reject singular or residual-inconsistent factorizations.

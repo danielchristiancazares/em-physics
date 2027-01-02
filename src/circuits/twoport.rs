@@ -57,6 +57,10 @@ impl TwoPort {
         self.a * self.d - self.b * self.c
     }
 
+    fn abcd_is_finite(&self) -> bool {
+        self.a.is_finite() && self.b.is_finite() && self.c.is_finite() && self.d.is_finite()
+    }
+
     /// Cascades this two-port with `rhs` (i.e., self followed by rhs).
     #[must_use]
     #[expect(
@@ -77,7 +81,7 @@ impl TwoPort {
     /// Returns `None` if conversion is ill-conditioned.
     #[must_use]
     pub fn to_z(&self) -> Option<[[C; 2]; 2]> {
-        if self.c.norm() == 0.0 {
+        if !self.abcd_is_finite() || self.c.norm() == 0.0 {
             return None;
         }
         let inv_c = C::new(1.0, 0.0) / self.c;
@@ -89,7 +93,7 @@ impl TwoPort {
     /// are dependent, so no finite Y matrix describes the two-port.
     #[must_use]
     pub fn to_y(&self) -> Option<[[C; 2]; 2]> {
-        if self.b == C::default() {
+        if !self.abcd_is_finite() || self.b == C::default() {
             return None;
         }
         let inv_b = C::new(1.0, 0.0) / self.b;
@@ -164,7 +168,12 @@ impl TwoPort {
     /// Uses power-wave normalization.
     #[must_use]
     pub fn to_s_unequal(&self, z01: Scalar, z02: Scalar) -> Option<SParameters> {
-        if !z01.is_finite() || !z02.is_finite() || z01 <= 0.0 || z02 <= 0.0 {
+        if !self.abcd_is_finite()
+            || !z01.is_finite()
+            || !z02.is_finite()
+            || z01 <= 0.0
+            || z02 <= 0.0
+        {
             return None;
         }
         // Normalize the ABCD chain to each port's power waves.
@@ -322,6 +331,15 @@ mod tests {
         let yparams = t.to_y().unwrap();
         let t_from_y = TwoPort::from_y(yparams).unwrap();
         assert_relative_eq!(t_from_y.c.re, t.c.re, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn nonfinite_abcd_is_not_a_convertible_matrix() {
+        let nan = C::new(f64::NAN, f64::NAN);
+        let t = TwoPort::from_abcd(nan, nan, nan, nan);
+        assert!(t.to_z().is_none());
+        assert!(t.to_y().is_none());
+        assert!(t.to_s(50.0).is_none());
     }
 
     #[test]

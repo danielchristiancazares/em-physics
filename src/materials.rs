@@ -96,22 +96,50 @@ pub struct DrudeModel {
     pub epsilon_infinity: Scalar,
 }
 
+impl DrudeModel {
+    /// Relative permittivity for the `e^{+jωt}` convention used by the crate.
+    fn epsilon_rel(&self, omega: Scalar) -> Complex<Scalar> {
+        let j = Complex::new(0.0, 1.0);
+        let omega_c = Complex::new(omega, 0.0);
+        let numerator = Complex::new(self.plasma_frequency.powi(2), 0.0);
+        let denominator = omega_c * (omega_c - j * self.collision_frequency);
+        Complex::new(self.epsilon_infinity, 0.0) - numerator / denominator
+    }
+
+    fn dc_conductivity(&self) -> Scalar {
+        if self.collision_frequency == 0.0 {
+            if self.plasma_frequency == 0.0 {
+                0.0
+            } else {
+                Scalar::INFINITY
+            }
+        } else {
+            VACUUM_PERMITTIVITY * self.plasma_frequency.powi(2) / self.collision_frequency
+        }
+    }
+
+    fn dc_permittivity(&self) -> Scalar {
+        if self.collision_frequency == 0.0 {
+            self.epsilon_infinity * VACUUM_PERMITTIVITY
+        } else {
+            (self.epsilon_infinity
+                - self.plasma_frequency.powi(2) / self.collision_frequency.powi(2))
+                * VACUUM_PERMITTIVITY
+        }
+    }
+}
+
 impl DispersiveMaterial for DrudeModel {
     fn properties(&self, omega: Scalar) -> MaterialProperties {
         if omega.abs() < Scalar::EPSILON {
             return MaterialProperties {
-                permittivity: self.epsilon_infinity * VACUUM_PERMITTIVITY,
+                permittivity: self.dc_permittivity(),
                 permeability: VACUUM_PERMEABILITY,
-                conductivity: 0.0,
+                conductivity: self.dc_conductivity(),
             };
         }
 
-        let j = Complex::new(0.0, 1.0);
-        let omega_c = Complex::new(omega, 0.0);
-        let numerator = Complex::new(self.plasma_frequency.powi(2), 0.0);
-        let denominator = omega_c * (omega_c + j * self.collision_frequency);
-        let epsilon_rel = Complex::new(self.epsilon_infinity, 0.0) - numerator / denominator;
-
+        let epsilon_rel = self.epsilon_rel(omega);
         let epsilon = epsilon_rel.re * VACUUM_PERMITTIVITY;
         let sigma = -omega * epsilon_rel.im * VACUUM_PERMITTIVITY;
 
@@ -132,22 +160,25 @@ impl MaterialResponseProvider for MaterialProperties {
 impl MaterialResponseProvider for DrudeModel {
     fn response(&self, omega: Scalar) -> MaterialResponse {
         if omega.abs() < Scalar::EPSILON {
+            let sigma = self.dc_conductivity();
+            let imag = if sigma == 0.0 {
+                0.0
+            } else {
+                -sigma.signum() * Scalar::INFINITY
+            };
             return MaterialResponse {
-                epsilon: Complex::new(self.epsilon_infinity * VACUUM_PERMITTIVITY, 0.0),
+                epsilon: Complex::new(self.dc_permittivity(), imag),
                 mu: Complex::new(VACUUM_PERMEABILITY, 0.0),
-                sigma: 0.0,
+                sigma,
             };
         }
-        let j = Complex::new(0.0, 1.0);
-        let omega_c = Complex::new(omega, 0.0);
-        let numerator = Complex::new(self.plasma_frequency.powi(2), 0.0);
-        let denominator = omega_c * (omega_c + j * self.collision_frequency);
-        let epsilon_rel = Complex::new(self.epsilon_infinity, 0.0) - numerator / denominator;
-        let epsilon = epsilon_rel * Complex::new(VACUUM_PERMITTIVITY, 0.0);
+        let epsilon = self.epsilon_rel(omega) * Complex::new(VACUUM_PERMITTIVITY, 0.0);
+        // e^{+jωt}: ε = ε' - jσ/ω, so the conduction reported beside ε is σ = -ω Im(ε).
+        let sigma = -omega * epsilon.im;
         MaterialResponse {
             epsilon,
             mu: Complex::new(VACUUM_PERMEABILITY, 0.0),
-            sigma: 0.0,
+            sigma,
         }
     }
 }
@@ -187,5 +218,44 @@ mod tests {
         let response = material.response(0.0);
         assert!(!response.epsilon.re.is_nan());
         assert!(!response.epsilon.im.is_nan());
+    }
+
+    #[test]
+    fn drude_conductivity_is_positive_and_matches_dc_limit() {
+        let model = DrudeModel {
+            plasma_frequency: 1.0e16,
+            collision_frequency: 1.0e14,
+            epsilon_infinity: 1.0,
+        };
+        let expected = crate::constants::VACUUM_PERMITTIVITY * 1.0e16 * 1.0e16 / 1.0e14;
+        let dc = model.properties(0.0);
+        assert_relative_eq!(dc.conductivity, expected, max_relative = 1.0e-12);
+        let near = model.properties(1.0e10);
+        assert!(near.conductivity > 0.0);
+        assert_relative_eq!(near.conductivity, expected, max_relative = 1.0e-3);
+        let response = model.response(1.0e14);
+        assert!(response.epsilon.im < 0.0);
+    }
+
+    #[test]
+    fn drude_ac_response_sigma_matches_conductivity() {
+        let model = DrudeModel {
+            plasma_frequency: 1.0e16,
+            collision_frequency: 1.0e14,
+            epsilon_infinity: 1.0,
+        };
+        let omega = 1.0e12;
+        let props = model.properties(omega);
+        let response = model.response(omega);
+        // Independent e^{+jωt} extraction: σ = -ω Im(ε). At 1e12 rad/s this is 8.853302488551145e6 S/m.
+        let expected = -omega * response.epsilon.im;
+        assert!(response.sigma > 0.0);
+        assert_relative_eq!(response.sigma, expected, max_relative = 1.0e-12);
+        assert_relative_eq!(response.sigma, props.conductivity, max_relative = 1.0e-12);
+        assert_relative_eq!(
+            response.sigma,
+            8.853_302_488_551_145e6,
+            max_relative = 1.0e-12
+        );
     }
 }

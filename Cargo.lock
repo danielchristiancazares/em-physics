@@ -1434,6 +1434,7 @@ dependencies = [
  "nalgebra-sparse",
  "num-complex",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

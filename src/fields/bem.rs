@@ -99,6 +99,9 @@ pub fn potential_from_single_layer(
     sigma: &DVector<Scalar>,
     panels: &[FlatPanel],
 ) -> Vec<Scalar> {
+    if sigma.len() != panels.len() {
+        return vec![Scalar::NAN; points.len()];
+    }
     let mut out = Vec::with_capacity(points.len());
     for p in points {
         let mut phi = 0.0;
@@ -118,6 +121,9 @@ pub fn electric_field_from_single_layer(
     sigma: &DVector<Scalar>,
     panels: &[FlatPanel],
 ) -> Vec<R3> {
+    if sigma.len() != panels.len() {
+        return vec![R3::new(Scalar::NAN, Scalar::NAN, Scalar::NAN); points.len()];
+    }
     let mut out = Vec::with_capacity(points.len());
     for p in points {
         let mut e = R3::zeros();
@@ -217,5 +223,19 @@ mod tests {
             1.0,
             max_relative = 5e-2
         );
+    }
+
+    #[test]
+    fn mismatched_charge_density_does_not_panic() {
+        let panels = [FlatPanel::new(
+            R3::new(0.0, 0.0, 0.0),
+            R3::new(0.0, 0.0, 1.0),
+            1.0,
+        )];
+        let sigma = DVector::from_vec(vec![]);
+        let phi = potential_from_single_layer(&[R3::new(0.0, 0.0, 1.0)], &sigma, &panels);
+        assert!(phi[0].is_nan());
+        let field = electric_field_from_single_layer(&[R3::new(0.0, 0.0, 1.0)], &sigma, &panels);
+        assert!(field[0].iter().all(|component| component.is_nan()));
     }
 }

@@ -134,6 +134,20 @@ pub enum NPortError {
     /// Raised when reference impedances are invalid.
     #[error(transparent)]
     ReferenceImpedance(#[from] ReferenceImpedanceError),
+    /// Raised when a port terminal refers to a node outside the MNA system.
+    #[error("port node {node} is outside the allocated MNA nodes")]
+    InvalidPortNode {
+        /// Out-of-range node index.
+        node: usize,
+    },
+    /// Raised when a frequency index is outside the stored samples.
+    #[error("frequency index {index} is outside 0..{len}")]
+    FrequencyIndexOutOfRange {
+        /// Requested sample index.
+        index: usize,
+        /// Number of stored frequency samples.
+        len: usize,
+    },
 }
 
 /// Result of passivity validation at a single frequency point.
@@ -226,7 +240,7 @@ impl NPortNetwork {
                 best_idx = i;
             }
         }
-        Ok(&self.sparams[best_idx])
+        self.sparams.get(best_idx).ok_or(NPortError::EmptyNetwork)
     }
 
     /// Converts S-parameters to Y-parameters using power-wave normalization.
@@ -377,18 +391,26 @@ impl NPortNetwork {
             .ok_or(NPortError::SingularMatrix)
     }
 
+    fn sample_at(
+        &self,
+        freq_idx: usize,
+    ) -> Result<(&DMatrix<Complex<Scalar>>, Scalar), NPortError> {
+        let len = self.frequencies.len().min(self.sparams.len());
+        if freq_idx >= len {
+            return Err(NPortError::FrequencyIndexOutOfRange {
+                index: freq_idx,
+                len,
+            });
+        }
+        Ok((&self.sparams[freq_idx], self.frequencies[freq_idx]))
+    }
+
     /// Check passivity at a single frequency index.
     ///
     /// Uses SVD to compute singular values of the S-parameter matrix. A network is
     /// passive if all singular values are <= 1 (within numerical tolerance).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
-    #[must_use]
-    pub fn check_passivity_at(&self, freq_idx: usize) -> PassivityResult {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+    pub fn check_passivity_at(&self, freq_idx: usize) -> Result<PassivityResult, NPortError> {
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
 
         // Compute singular values via SVD
         // For complex matrices, singular values are the square roots of eigenvalues of S^H * S
@@ -396,12 +418,12 @@ impl NPortNetwork {
         let max_sv = svd.singular_values.iter().cloned().fold(0.0_f64, f64::max);
         let margin = 1.0 - max_sv;
 
-        PassivityResult {
+        Ok(PassivityResult {
             frequency_hz: freq_hz,
             is_passive: max_sv <= 1.0 + PASSIVITY_TOLERANCE,
             max_singular_value: max_sv,
             margin,
-        }
+        })
     }
 
     /// Check passivity across all frequency points.
@@ -421,9 +443,13 @@ impl NPortNetwork {
         let mut violations = Vec::new();
         let mut worst_margin = Scalar::INFINITY;
         let mut worst_freq = None;
+        let mut missing_sample = self.frequencies.len() != self.sparams.len();
 
         for idx in 0..self.frequencies.len() {
-            let result = self.check_passivity_at(idx);
+            let Ok(result) = self.check_passivity_at(idx) else {
+                missing_sample = true;
+                continue;
+            };
 
             if result.margin < worst_margin {
                 worst_margin = result.margin;
@@ -436,7 +462,7 @@ impl NPortNetwork {
         }
 
         PassivityReport {
-            all_passive: violations.is_empty(),
+            all_passive: !missing_sample && violations.is_empty(),
             violations,
             worst_margin,
             worst_frequency_hz: worst_freq,
@@ -444,16 +470,11 @@ impl NPortNetwork {
     }
 
     /// Check passivity from the Hermitian part of Y-parameters at a single frequency index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
     pub fn check_passivity_y_at(
         &self,
         freq_idx: usize,
     ) -> Result<HermitianPassivityResult, NPortError> {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
         let y = self.s_to_y(s)?;
         let min_eigenvalue = Self::hermitian_min_eigenvalue(&y);
         let margin = min_eigenvalue;
@@ -466,16 +487,11 @@ impl NPortNetwork {
     }
 
     /// Check passivity from the Hermitian part of Z-parameters at a single frequency index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
     pub fn check_passivity_z_at(
         &self,
         freq_idx: usize,
     ) -> Result<HermitianPassivityResult, NPortError> {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
         let z = self.s_to_z(s)?;
         let min_eigenvalue = Self::hermitian_min_eigenvalue(&z);
         let margin = min_eigenvalue;
@@ -564,10 +580,11 @@ impl NPortNetwork {
     /// This is a convenience method equivalent to `check_passivity().all_passive`.
     #[must_use]
     pub fn is_passive(&self) -> bool {
-        self.frequencies
-            .iter()
-            .enumerate()
-            .all(|(idx, _)| self.check_passivity_at(idx).is_passive)
+        self.frequencies.iter().enumerate().all(|(idx, _)| {
+            self.check_passivity_at(idx)
+                .map(|result| result.is_passive)
+                .unwrap_or(false)
+        })
     }
 
     fn hermitian_min_eigenvalue(matrix: &DMatrix<Complex<Scalar>>) -> Scalar {
@@ -599,6 +616,19 @@ impl NPortNetwork {
                 expected: self.port_count,
                 found: ports.len(),
             });
+        }
+        let node_count = mna.dimensions().0;
+        for &(positive, negative) in ports {
+            if let Some(node) = positive
+                && node >= node_count
+            {
+                return Err(NPortError::InvalidPortNode { node });
+            }
+            if let Some(node) = negative
+                && node >= node_count
+            {
+                return Err(NPortError::InvalidPortNode { node });
+            }
         }
         let freq_hz = ctx.omega / (2.0 * std::f64::consts::PI);
         let s = self.s_at(freq_hz)?;
@@ -779,7 +809,7 @@ mod tests {
             sparams: vec![DMatrix::zeros(2, 2)],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(result.is_passive);
         assert!((result.max_singular_value - 0.0).abs() < 1e-10);
         assert!((result.margin - 1.0).abs() < 1e-10);
@@ -803,7 +833,7 @@ mod tests {
             sparams: vec![s],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(result.is_passive);
         assert!((result.max_singular_value - 1.0).abs() < 1e-10);
         assert!(result.margin.abs() < 1e-10);
@@ -824,7 +854,7 @@ mod tests {
             sparams: vec![s],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(!result.is_passive);
         assert!((result.max_singular_value - 2.0).abs() < 1e-10);
         assert!((result.margin - (-1.0)).abs() < 1e-10);
@@ -862,6 +892,81 @@ mod tests {
         for bad in ["# Hz Z RI\n1 0 0", "1 NaN 0", "1", "1 0 0\n2 0"] {
             assert!(read_touchstone(bad).is_err());
         }
+        let wrapped =
+            "# GHZ S RI R 50\n1 0.1 0 0.2 0 0.3 0\n0.4 0 0.5 0 0.6 0\n0.7 0 0.8 0 0.9 0\n";
+        assert!(read_touchstone(wrapped).is_err());
+    }
+
+    #[test]
+    fn three_port_touchstone_uses_row_major_order() {
+        let net = read_touchstone(
+            "# Hz S RI R 50\n1  11 0  12 0  13 0  21 0  22 0  23 0  31 0  32 0  33 0\n",
+        )
+        .unwrap();
+        let s = net.s_at(1.0).unwrap();
+        assert_eq!(net.port_count, 3);
+        assert_relative_eq!(s[(0, 1)].re, 12.0);
+        assert_relative_eq!(s[(1, 0)].re, 21.0);
+        assert_relative_eq!(s[(2, 0)].re, 31.0);
+        assert_relative_eq!(s[(0, 2)].re, 13.0);
+    }
+
+    #[test]
+    fn stamp_rejects_out_of_range_port_nodes() {
+        let net = read_touchstone("# Hz S RI R 50\n1 0 0").unwrap();
+        let mut mna = MnaBuilder::new(1);
+        mna.stamp_resistor(Some(0), None, 50.0);
+        let err = net
+            .stamp_into_mna(
+                AcContext {
+                    omega: 2.0 * std::f64::consts::PI,
+                },
+                &[(Some(3), None)],
+                &mut mna,
+            )
+            .unwrap_err();
+        assert!(matches!(err, NPortError::InvalidPortNode { node: 3 }));
+    }
+
+    #[test]
+    fn passivity_checks_reject_out_of_range_frequency_index() {
+        let net = read_touchstone("# Hz S RI R 50\n1 0 0").unwrap();
+        assert!(matches!(
+            net.check_passivity_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+        assert!(matches!(
+            net.check_passivity_y_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+        assert!(matches!(
+            net.check_passivity_z_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+    }
+
+    #[test]
+    fn s_at_rejects_missing_s_matrices() {
+        let network = NPortNetwork {
+            port_count: 1,
+            z0: uniform_z0(1),
+            frequencies: vec![1e9],
+            sparams: Vec::new(),
+        };
+        assert!(matches!(network.s_at(1e9), Err(NPortError::EmptyNetwork)));
+    }
+
+    #[test]
+    fn check_passivity_rejects_missing_s_matrices_without_panicking() {
+        let network = NPortNetwork {
+            port_count: 1,
+            z0: uniform_z0(1),
+            frequencies: vec![1e9, 2e9],
+            sparams: Vec::new(),
+        };
+        let report = network.check_passivity();
+        assert!(!report.all_passive);
+        assert!(!network.is_passive());
     }
 
     /// Test Touchstone parsing with passivity check.

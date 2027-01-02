@@ -339,7 +339,7 @@ fn update_text(state: Res<CircuitState>, mut query: Query<&mut Text, With<InfoTe
 
     let display_text = format!(
         "Gate toggles: [{}]  (press 1/2/3, space to invert)\n\
-Node voltage: {:.3} V   Supply current: {:.3} A   Delivered power: {:.3} W\n{}\n|B| at probe: {:.3} μT   |E| (60 Hz): {:.3} mV/m",
+Node voltage: {:.3} V   Supply current: {:.3} A   Delivered power: {:.3} W\n{}\n|B| at probe: {:.3e} μT   |E| (60 Hz): {:.3} mV/m",
         gate_labels.join("  "),
         state.node_voltage,
         state.source_current,
