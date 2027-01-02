@@ -443,11 +443,13 @@ impl NPortNetwork {
         let mut violations = Vec::new();
         let mut worst_margin = Scalar::INFINITY;
         let mut worst_freq = None;
+        let mut missing_sample = self.frequencies.len() != self.sparams.len();
 
         for idx in 0..self.frequencies.len() {
-            let result = self
-                .check_passivity_at(idx)
-                .expect("frequency index is in range");
+            let Ok(result) = self.check_passivity_at(idx) else {
+                missing_sample = true;
+                continue;
+            };
 
             if result.margin < worst_margin {
                 worst_margin = result.margin;
@@ -460,7 +462,7 @@ impl NPortNetwork {
         }
 
         PassivityReport {
-            all_passive: violations.is_empty(),
+            all_passive: !missing_sample && violations.is_empty(),
             violations,
             worst_margin,
             worst_frequency_hz: worst_freq,
@@ -938,6 +940,19 @@ mod tests {
             sparams: Vec::new(),
         };
         assert!(matches!(network.s_at(1e9), Err(NPortError::EmptyNetwork)));
+    }
+
+    #[test]
+    fn check_passivity_rejects_missing_s_matrices_without_panicking() {
+        let network = NPortNetwork {
+            port_count: 1,
+            z0: uniform_z0(1),
+            frequencies: vec![1e9, 2e9],
+            sparams: Vec::new(),
+        };
+        let report = network.check_passivity();
+        assert!(!report.all_passive);
+        assert!(!network.is_passive());
     }
 
     /// Test Touchstone parsing with passivity check.

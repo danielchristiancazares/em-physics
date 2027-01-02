@@ -103,7 +103,7 @@ fn main() -> Result<(), SimulationError> {
   must match the panel count.
 - Logarithmic sweeps need finite positive frequency bounds. A nonpositive
   bound yields an empty sweep. Transmission-line length must be finite and
-  nonnegative.
+  nonnegative; otherwise `to_twoport` and `input_impedance` return `None`.
 
 ## Features
 

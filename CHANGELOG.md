@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `logspace_hz` returns an empty sweep instead of panicking when a bound is not positive.
 - Passivity helpers return an error for an out-of-range frequency index instead of panicking.
 - A negative transmission-line length no longer produces the inverse-line ABCD matrix.
+- Negative or nonfinite transmission-line lengths return `None` from `to_twoport` and `input_impedance`, and nonfinite ABCD matrices no longer convert to Z or Y parameters.
+- `check_passivity` no longer panics when frequency samples have no matching S matrices.
+- Sparse ordering helpers reject invalid permutations and non-square matrices instead of panicking.
 - Transient t=0 source derivatives stay accurate for fast sources by shrinking the finite-difference step.
 - Single-layer BEM potential and field evaluation reject a charge vector whose length does not match the panel list.
 - N-port `s_at` returns an error when frequency samples have no matching S matrix.
