@@ -369,12 +369,39 @@ impl MnaTransientEngine {
     }
 
     fn source_derivative(source: &VoltageSourceElem, time: Scalar) -> Scalar {
-        // 1 ps keeps the central difference accurate through microwave rates
-        // while remaining well above f64 cancellation for ordinary source levels.
-        const EPS: Scalar = 1.0e-12;
-        let plus = (source.value_fn)(time + EPS);
-        let minus = (source.value_fn)(time - EPS);
-        (plus - minus) / (2.0 * EPS)
+        let central = |eps: Scalar| {
+            let plus = (source.value_fn)(time + eps);
+            let minus = (source.value_fn)(time - eps);
+            (plus - minus) / (2.0 * eps)
+        };
+        // Start from a microsecond-scale step and shrink until the estimate
+        // stabilizes. A fixed 1 ps step loses accuracy for 100 GHz sources,
+        // while an overly small step loses digits on large DC offsets.
+        // Start from a step small enough for 100 GHz sources, then grow while
+        // the estimate stays consistent. Growing reduces cancellation on large
+        // DC offsets without aliasing a fast sinusoid.
+        let mut eps = 1.0e-14;
+        let mut best = central(eps);
+        if !best.is_finite() {
+            return best;
+        }
+        for _ in 0..28 {
+            let larger_eps = eps * 2.0;
+            if larger_eps > 1.0e-6 {
+                break;
+            }
+            let larger = central(larger_eps);
+            if !larger.is_finite() {
+                break;
+            }
+            if (larger - best).abs() <= 1.0e-6 * (1.0 + best.abs()) {
+                best = larger;
+                eps = larger_eps;
+            } else {
+                break;
+            }
+        }
+        best
     }
 
     fn recover_initial_currents(
@@ -829,6 +856,25 @@ mod tests {
         let waveform = engine.waveform();
         let expected = -1e-6 * 2.0 * std::f64::consts::PI * 1.0e3;
         approx::assert_relative_eq!(waveform.source_currents[0][0], expected, epsilon = 1e-8);
+    }
+
+    #[test]
+    fn fast_sine_source_keeps_t0_capacitor_current() {
+        let freq = 1.0e11;
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Bdf1);
+        engine.add_voltage_source(Some(0), None, move |t| {
+            (2.0 * std::f64::consts::PI * freq * t).sin()
+        });
+        engine.add_capacitor(Some(0), None, 1e-12, 0.0);
+        let config =
+            SimulationConfig::time("fast", Duration::from_nanos(2), Duration::from_nanos(1));
+        engine.run(&config).expect("100 GHz source");
+        let expected = -1e-12 * 2.0 * std::f64::consts::PI * freq;
+        approx::assert_relative_eq!(
+            engine.waveform().source_currents[0][0],
+            expected,
+            max_relative = 1e-4
+        );
     }
 
     #[test]

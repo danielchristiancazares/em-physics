@@ -140,6 +140,14 @@ pub enum NPortError {
         /// Out-of-range node index.
         node: usize,
     },
+    /// Raised when a frequency index is outside the stored samples.
+    #[error("frequency index {index} is outside 0..{len}")]
+    FrequencyIndexOutOfRange {
+        /// Requested sample index.
+        index: usize,
+        /// Number of stored frequency samples.
+        len: usize,
+    },
 }
 
 /// Result of passivity validation at a single frequency point.
@@ -232,7 +240,7 @@ impl NPortNetwork {
                 best_idx = i;
             }
         }
-        Ok(&self.sparams[best_idx])
+        self.sparams.get(best_idx).ok_or(NPortError::EmptyNetwork)
     }
 
     /// Converts S-parameters to Y-parameters using power-wave normalization.
@@ -383,18 +391,26 @@ impl NPortNetwork {
             .ok_or(NPortError::SingularMatrix)
     }
 
+    fn sample_at(
+        &self,
+        freq_idx: usize,
+    ) -> Result<(&DMatrix<Complex<Scalar>>, Scalar), NPortError> {
+        let len = self.frequencies.len().min(self.sparams.len());
+        if freq_idx >= len {
+            return Err(NPortError::FrequencyIndexOutOfRange {
+                index: freq_idx,
+                len,
+            });
+        }
+        Ok((&self.sparams[freq_idx], self.frequencies[freq_idx]))
+    }
+
     /// Check passivity at a single frequency index.
     ///
     /// Uses SVD to compute singular values of the S-parameter matrix. A network is
     /// passive if all singular values are <= 1 (within numerical tolerance).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
-    #[must_use]
-    pub fn check_passivity_at(&self, freq_idx: usize) -> PassivityResult {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+    pub fn check_passivity_at(&self, freq_idx: usize) -> Result<PassivityResult, NPortError> {
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
 
         // Compute singular values via SVD
         // For complex matrices, singular values are the square roots of eigenvalues of S^H * S
@@ -402,12 +418,12 @@ impl NPortNetwork {
         let max_sv = svd.singular_values.iter().cloned().fold(0.0_f64, f64::max);
         let margin = 1.0 - max_sv;
 
-        PassivityResult {
+        Ok(PassivityResult {
             frequency_hz: freq_hz,
             is_passive: max_sv <= 1.0 + PASSIVITY_TOLERANCE,
             max_singular_value: max_sv,
             margin,
-        }
+        })
     }
 
     /// Check passivity across all frequency points.
@@ -429,7 +445,9 @@ impl NPortNetwork {
         let mut worst_freq = None;
 
         for idx in 0..self.frequencies.len() {
-            let result = self.check_passivity_at(idx);
+            let result = self
+                .check_passivity_at(idx)
+                .expect("frequency index is in range");
 
             if result.margin < worst_margin {
                 worst_margin = result.margin;
@@ -450,16 +468,11 @@ impl NPortNetwork {
     }
 
     /// Check passivity from the Hermitian part of Y-parameters at a single frequency index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
     pub fn check_passivity_y_at(
         &self,
         freq_idx: usize,
     ) -> Result<HermitianPassivityResult, NPortError> {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
         let y = self.s_to_y(s)?;
         let min_eigenvalue = Self::hermitian_min_eigenvalue(&y);
         let margin = min_eigenvalue;
@@ -472,16 +485,11 @@ impl NPortNetwork {
     }
 
     /// Check passivity from the Hermitian part of Z-parameters at a single frequency index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `freq_idx` is out of bounds.
     pub fn check_passivity_z_at(
         &self,
         freq_idx: usize,
     ) -> Result<HermitianPassivityResult, NPortError> {
-        let s = &self.sparams[freq_idx];
-        let freq_hz = self.frequencies[freq_idx];
+        let (s, freq_hz) = self.sample_at(freq_idx)?;
         let z = self.s_to_z(s)?;
         let min_eigenvalue = Self::hermitian_min_eigenvalue(&z);
         let margin = min_eigenvalue;
@@ -570,10 +578,11 @@ impl NPortNetwork {
     /// This is a convenience method equivalent to `check_passivity().all_passive`.
     #[must_use]
     pub fn is_passive(&self) -> bool {
-        self.frequencies
-            .iter()
-            .enumerate()
-            .all(|(idx, _)| self.check_passivity_at(idx).is_passive)
+        self.frequencies.iter().enumerate().all(|(idx, _)| {
+            self.check_passivity_at(idx)
+                .map(|result| result.is_passive)
+                .unwrap_or(false)
+        })
     }
 
     fn hermitian_min_eigenvalue(matrix: &DMatrix<Complex<Scalar>>) -> Scalar {
@@ -798,7 +807,7 @@ mod tests {
             sparams: vec![DMatrix::zeros(2, 2)],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(result.is_passive);
         assert!((result.max_singular_value - 0.0).abs() < 1e-10);
         assert!((result.margin - 1.0).abs() < 1e-10);
@@ -822,7 +831,7 @@ mod tests {
             sparams: vec![s],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(result.is_passive);
         assert!((result.max_singular_value - 1.0).abs() < 1e-10);
         assert!(result.margin.abs() < 1e-10);
@@ -843,7 +852,7 @@ mod tests {
             sparams: vec![s],
         };
 
-        let result = network.check_passivity_at(0);
+        let result = network.check_passivity_at(0).unwrap();
         assert!(!result.is_passive);
         assert!((result.max_singular_value - 2.0).abs() < 1e-10);
         assert!((result.margin - (-1.0)).abs() < 1e-10);
@@ -901,6 +910,34 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, NPortError::InvalidPortNode { node: 3 }));
+    }
+
+    #[test]
+    fn passivity_checks_reject_out_of_range_frequency_index() {
+        let net = read_touchstone("# Hz S RI R 50\n1 0 0").unwrap();
+        assert!(matches!(
+            net.check_passivity_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+        assert!(matches!(
+            net.check_passivity_y_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+        assert!(matches!(
+            net.check_passivity_z_at(3),
+            Err(NPortError::FrequencyIndexOutOfRange { index: 3, len: 1 })
+        ));
+    }
+
+    #[test]
+    fn s_at_rejects_missing_s_matrices() {
+        let network = NPortNetwork {
+            port_count: 1,
+            z0: uniform_z0(1),
+            frequencies: vec![1e9],
+            sparams: Vec::new(),
+        };
+        assert!(matches!(network.s_at(1e9), Err(NPortError::EmptyNetwork)));
     }
 
     /// Test Touchstone parsing with passivity check.

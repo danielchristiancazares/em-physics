@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Stamp helpers reject negative or nonfinite R/L/C values and out-of-range nodes without panicking; a later solve returns `None`.
 - Transient t=0 source and capacitor currents are recovered from the consistent initial derivatives when a capacitor IC stamp is omitted.
 - N-port stamps reject port nodes outside the allocated MNA system.
+- `logspace_hz` returns an empty sweep instead of panicking when a bound is not positive.
+- Passivity helpers return an error for an out-of-range frequency index instead of panicking.
+- A negative transmission-line length no longer produces the inverse-line ABCD matrix.
+- Transient t=0 source derivatives stay accurate for fast sources by shrinking the finite-difference step.
+- Single-layer BEM potential and field evaluation reject a charge vector whose length does not match the panel list.
+- N-port `s_at` returns an error when frequency samples have no matching S matrix.
 - Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.
 - Iterative solvers no longer break down on MNA systems with voltage sources.
 - Transient starts accept a capacitor whose initial voltage already matches a parallel voltage source, and later steps reject singular or residual-inconsistent factorizations.

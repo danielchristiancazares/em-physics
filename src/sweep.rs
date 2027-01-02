@@ -19,10 +19,15 @@ pub fn linspace(start: Scalar, stop: Scalar, n: usize) -> Vec<Scalar> {
 }
 
 /// Generates `n` logarithmically spaced samples between `start` and `stop` (Hz).
-/// Requires start > 0 and stop > 0.
+///
+/// Returns an empty vector when `n` is zero or when either bound is not finite
+/// and positive.
 #[must_use]
 pub fn logspace_hz(start_hz: Scalar, stop_hz: Scalar, n: usize) -> Vec<Scalar> {
-    assert!(start_hz > 0.0 && stop_hz > 0.0);
+    if n == 0 || !start_hz.is_finite() || !stop_hz.is_finite() || start_hz <= 0.0 || stop_hz <= 0.0
+    {
+        return Vec::new();
+    }
     match n {
         0 => Vec::new(),
         1 => vec![start_hz],
@@ -123,5 +128,16 @@ mod tests {
         let ws = vec![1.0, 2.0, 3.0];
         let out = sweep_map(ws, |w| w * 2.0);
         assert_eq!(out, vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn logspace_rejects_nonpositive_bounds_without_panic() {
+        assert!(logspace_hz(0.0, 1.0, 4).is_empty());
+        assert!(logspace_hz(-1.0, 10.0, 4).is_empty());
+        assert!(angular_freq_logspace(1.0, 0.0, 3).is_empty());
+        let hz = logspace_hz(1.0, 100.0, 3);
+        assert_eq!(hz.len(), 3);
+        assert_relative_eq!(hz[0], 1.0);
+        assert_relative_eq!(hz[2], 100.0);
     }
 }

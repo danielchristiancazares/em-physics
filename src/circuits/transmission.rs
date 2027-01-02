@@ -55,8 +55,15 @@ impl TransmissionLine {
     }
 
     /// Returns ABCD two-port for angular frequency `omega`.
+    ///
+    /// A negative or nonfinite length is not a physical line. The returned
+    /// ABCD entries are NaN so callers do not receive the inverse-line matrix.
     #[must_use]
     pub fn to_twoport(&self, omega: Scalar) -> TwoPort {
+        if !self.length_m.is_finite() || self.length_m < 0.0 {
+            let nan = C::new(Scalar::NAN, Scalar::NAN);
+            return TwoPort::from_abcd(nan, nan, nan, nan);
+        }
         // γ = sqrt((R + jωL)(G + jωC)); Zc = sqrt((R + jωL)/(G + jωC))
         let j = C::new(0.0, 1.0);
         let r = self.rlgc.r_per_m;
@@ -99,6 +106,9 @@ impl TransmissionLine {
     /// Input impedance with load `z_load` at angular frequency `omega`.
     #[must_use]
     pub fn input_impedance(&self, omega: Scalar, z_load: C) -> C {
+        if !self.length_m.is_finite() || self.length_m < 0.0 {
+            return C::new(Scalar::NAN, Scalar::NAN);
+        }
         let j = C::new(0.0, 1.0);
         let r = self.rlgc.r_per_m;
         let l = self.rlgc.l_per_m;
@@ -175,5 +185,17 @@ mod tests {
         let det = t.determinant();
         assert_relative_eq!(det.re, 1.0, epsilon = 1e-6);
         assert_relative_eq!(det.im, 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn negative_length_does_not_invert_the_line() {
+        let tl = TransmissionLine::lossless(-0.1, 250e-9, 100e-12);
+        let t = tl.to_twoport(2.0 * std::f64::consts::PI * 1.0e9);
+        assert!(t.a.re.is_nan() && t.b.re.is_nan());
+        assert!(
+            tl.input_impedance(2.0 * std::f64::consts::PI * 1.0e9, C::new(50.0, 0.0))
+                .re
+                .is_nan()
+        );
     }
 }

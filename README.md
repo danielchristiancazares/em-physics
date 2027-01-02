@@ -99,7 +99,11 @@ fn main() -> Result<(), SimulationError> {
   sample. The parser does not support continuation lines or Touchstone 2 blocks.
   A wrapped Touchstone file is rejected rather than assembled into a matrix.
 - Boundary-element matrices use centroid collocation and a regularized
-  self-term. Far-field Laplace potentials follow `1/(4 π r)`.
+  self-term. Far-field Laplace potentials follow `1/(4 π r)`. Charge vectors
+  must match the panel count.
+- Logarithmic sweeps need finite positive frequency bounds. A nonpositive
+  bound yields an empty sweep. Transmission-line length must be finite and
+  nonnegative.
 
 ## Features
 
