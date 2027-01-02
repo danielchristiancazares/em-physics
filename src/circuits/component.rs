@@ -38,7 +38,11 @@ impl Resistor {
 
 impl Component for Resistor {
     fn impedance(&self, _omega: Scalar) -> Complex<Scalar> {
-        Complex::new(self.resistance(), 0.0)
+        if !self.resistance().is_finite() || self.resistance() < 0.0 {
+            Complex::new(Scalar::NAN, Scalar::NAN)
+        } else {
+            Complex::new(self.resistance(), 0.0)
+        }
     }
 
     fn name(&self) -> &str {
@@ -73,7 +77,9 @@ impl Capacitor {
 
 impl Component for Capacitor {
     fn impedance(&self, omega: Scalar) -> Complex<Scalar> {
-        if omega.abs() < Scalar::EPSILON {
+        if !self.capacitance().is_finite() || self.capacitance() < 0.0 {
+            Complex::new(Scalar::NAN, Scalar::NAN)
+        } else if omega.abs() < Scalar::EPSILON || self.capacitance() == 0.0 {
             Complex::new(f64::INFINITY, 0.0)
         } else {
             Complex::new(0.0, -1.0 / (omega * self.capacitance()))
@@ -112,7 +118,11 @@ impl Inductor {
 
 impl Component for Inductor {
     fn impedance(&self, omega: Scalar) -> Complex<Scalar> {
-        Complex::new(0.0, omega * self.inductance())
+        if !self.inductance().is_finite() || self.inductance() < 0.0 {
+            Complex::new(Scalar::NAN, Scalar::NAN)
+        } else {
+            Complex::new(0.0, omega * self.inductance())
+        }
     }
 
     fn name(&self) -> &str {

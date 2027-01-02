@@ -34,6 +34,8 @@ pub struct SparseMnaBuilder {
     coo: CooMatrix<Complex<Scalar>>,
     /// Right-hand side vector b.
     rhs: DVector<Complex<Scalar>>,
+    /// True when a stamp used an invalid node, index, or passive value.
+    invalid: bool,
 }
 
 impl SparseMnaBuilder {
@@ -47,18 +49,41 @@ impl SparseMnaBuilder {
             m: 0,
             coo: CooMatrix::new(node_count, node_count),
             rhs: DVector::zeros(node_count),
+            invalid: false,
+        }
+    }
+
+    fn reject_nodes(&mut self, nodes: &[Node]) -> bool {
+        if nodes
+            .iter()
+            .copied()
+            .all(|node| super::stamp::node_in_range(node, self.n))
+        {
+            false
+        } else {
+            self.invalid = true;
+            true
         }
     }
 
     /// Adds a value to the system matrix at position (i, j).
     /// COO format allows duplicates; they will be summed during CSC conversion.
     pub fn add(&mut self, i: usize, j: usize, val: Complex<Scalar>) {
-        self.coo.push(i, j, val);
+        let dim = self.n + self.m;
+        if i < dim && j < dim && val.is_finite() {
+            self.coo.push(i, j, val);
+        } else {
+            self.invalid = true;
+        }
     }
 
     /// Adds a value to the right-hand side vector at index i.
     pub fn add_rhs(&mut self, i: usize, val: Complex<Scalar>) {
-        self.rhs[i] += val;
+        if i < self.rhs.len() && val.is_finite() {
+            self.rhs[i] += val;
+        } else {
+            self.invalid = true;
+        }
     }
 
     /// Returns the current system dimensions: (node_count, extra_variable_count).
@@ -117,9 +142,14 @@ impl SparseMnaBuilder {
     /// The conductance g = 1/r is added to the admittance matrix using
     /// the standard two-port stamp pattern.
     pub fn stamp_resistor(&mut self, a: Node, b: Node, r: Scalar) {
-        // Use the same finite short approximation as a DC inductor.
-        let g = Complex::new(if r == 0.0 { 1e12 } else { r.recip() }, 0.0);
-        self.stamp_admittance(a, b, g);
+        if self.reject_nodes(&[a, b]) {
+            return;
+        }
+        let Some(g) = super::stamp::resistance_conductance(r) else {
+            self.invalid = true;
+            return;
+        };
+        self.stamp_admittance(a, b, Complex::new(g, 0.0));
     }
 
     /// Stamps a capacitor of capacitance `c` (F) between nodes `a` and `b` for AC analysis.
@@ -127,12 +157,16 @@ impl SparseMnaBuilder {
     /// Admittance Y = jωC is stamped into the matrix.
     /// At DC (ω=0), the capacitor is an open circuit (no stamp).
     pub fn stamp_capacitor(&mut self, a: Node, b: Node, c: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
-            return; // Open circuit at DC
+        if self.reject_nodes(&[a, b]) {
+            return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = j * (ctx.omega * c);
-        self.stamp_admittance(a, b, y);
+        let Some(y) = super::stamp::capacitor_admittance(c, ctx) else {
+            self.invalid = true;
+            return;
+        };
+        if y != Complex::new(0.0, 0.0) {
+            self.stamp_admittance(a, b, y);
+        }
     }
 
     /// Stamps an inductor of inductance `l` (H) between nodes `a` and `b` for AC analysis.
@@ -140,14 +174,13 @@ impl SparseMnaBuilder {
     /// Admittance Y = -j/(ωL) is stamped into the matrix.
     /// At DC (ω=0), the inductor is a short circuit (modeled as large conductance).
     pub fn stamp_inductor(&mut self, a: Node, b: Node, l: Scalar, ctx: AcContext) {
-        if ctx.omega == 0.0 {
-            // Short circuit at DC: model as very large conductance
-            let g = Complex::new(1.0e12, 0.0);
-            self.stamp_admittance(a, b, g);
+        if self.reject_nodes(&[a, b]) {
             return;
         }
-        let j = Complex::new(0.0, 1.0);
-        let y = -j / (ctx.omega * l);
+        let Some(y) = super::stamp::inductor_admittance(l, ctx) else {
+            self.invalid = true;
+            return;
+        };
         self.stamp_admittance(a, b, y);
     }
 
@@ -179,6 +212,10 @@ impl SparseMnaBuilder {
     /// Current flows into the network at `pos` and out at `neg`.
     /// This modifies the RHS vector only.
     pub fn stamp_current_source(&mut self, pos: Node, neg: Node, i: Complex<Scalar>) {
+        if self.reject_nodes(&[pos, neg]) || !i.is_finite() {
+            self.invalid = true;
+            return;
+        }
         if let Some(p) = Self::node_index(pos) {
             self.rhs[p] += i;
         }
@@ -197,6 +234,10 @@ impl SparseMnaBuilder {
         let k = self.m;
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[pos, neg]) || !v.is_finite() {
+            self.invalid = true;
+            return k;
+        }
 
         // Add KCL coupling: current variable k affects node equations
         if let Some(p) = Self::node_index(pos) {
@@ -220,6 +261,10 @@ impl SparseMnaBuilder {
     /// - Output port: nodes `op` (positive) and `on` (negative)
     /// - Transconductance: `g` (S)
     pub fn stamp_vccs(&mut self, op: Node, on: Node, cp: Node, cn: Node, g: Scalar) {
+        if self.reject_nodes(&[op, on, cp, cn]) || !g.is_finite() {
+            self.invalid = true;
+            return;
+        }
         let g = Complex::new(g, 0.0);
 
         // Current into output positive node: g*(V(cp) - V(cn))
@@ -255,6 +300,10 @@ impl SparseMnaBuilder {
         let k = self.m;
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[op, on, cp, cn]) || !mu.is_finite() {
+            self.invalid = true;
+            return k;
+        }
         let mu = Complex::new(mu, 0.0);
 
         // KCL coupling for the source current
@@ -287,6 +336,10 @@ impl SparseMnaBuilder {
     ///
     /// Note: `ctrl_k` must be the index returned by a previous voltage source stamp.
     pub fn stamp_cccs(&mut self, op: Node, on: Node, ctrl_k: usize, alpha: Scalar) {
+        if self.reject_nodes(&[op, on]) || ctrl_k >= self.m || !alpha.is_finite() {
+            self.invalid = true;
+            return;
+        }
         let a = Complex::new(alpha, 0.0);
         let col = self.k_idx(ctrl_k);
 
@@ -310,6 +363,10 @@ impl SparseMnaBuilder {
         let k = self.m;
         self.ensure_capacity(k + 1);
         let row = self.k_idx(k);
+        if self.reject_nodes(&[op, on]) || ctrl_k >= k || !mu.is_finite() {
+            self.invalid = true;
+            return k;
+        }
 
         // KCL coupling for the new source current
         if let Some(p) = Self::node_index(op) {
@@ -373,6 +430,9 @@ impl SparseMnaBuilder {
     /// ```
     #[must_use]
     pub fn solve(&self) -> Option<DVector<Complex<Scalar>>> {
+        if self.invalid {
+            return None;
+        }
         let (matrix, rhs) = self.clone().finalize();
 
         let mut solver = SparseLuSolver::new();
@@ -409,9 +469,14 @@ impl SparseMnaBuilder {
     /// ```
     #[must_use]
     pub fn solve_with_report(&self) -> (Option<DVector<Complex<Scalar>>>, SolveReport) {
-        let (matrix, rhs) = self.clone().finalize();
-
         let mut report = SolveReport::default();
+        if self.invalid {
+            report
+                .notes
+                .push("invalid stamp: out-of-range node, source index, or passive value".into());
+            return (None, report);
+        }
+        let (matrix, rhs) = self.clone().finalize();
 
         // Detect floating nodes: rows with near-zero coefficients
         let n = self.n;
@@ -622,6 +687,15 @@ mod tests {
 
         assert_matrices_equal(&sparse_a, &dense_a, 1e-10);
         assert_vectors_equal(&sparse_b, &dense_b, 1e-10);
+    }
+
+    #[test]
+    fn sparse_zero_inductance_is_a_short() {
+        let mut zero_l = SparseMnaBuilder::new(1, 4);
+        zero_l.stamp_inductor(Some(0), None, 0.0, AcContext { omega: 1.0e3 });
+        zero_l.stamp_current_source(Some(0), None, Complex::new(1.0, 0.0));
+        let v = zero_l.solve().expect("L=0 sparse short");
+        assert_relative_eq!(v[0].re, 0.0, epsilon = 1e-9);
     }
 
     #[test]

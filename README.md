@@ -76,22 +76,30 @@ fn main() -> Result<(), SimulationError> {
 - Use SI units. Functions that accept `omega` take radians per second.
   Touchstone and vector fitting use hertz. AC quantities use complex phasors.
 - In Rust, `Some(0)` is the first node and `None` is ground. Allocate enough
-  nodes before stamping. A positive current source injects current into its
-  first node. The SPICE importer converts the opposite SPICE convention.
-- The nodal builders approximate zero ohms and DC inductors with 10¹² S.
-  Merge nodes for an ideal wire. Check `report.success` before using an AC
+  nodes before stamping. Out-of-range nodes mark the system invalid and the
+  solve returns `None` instead of panicking. A positive current source injects
+  current into its first node. The SPICE importer converts the opposite SPICE
+  convention.
+- The nodal builders approximate zero ohms, zero inductance, and DC inductors
+  with 10¹² S. Merge nodes for an ideal wire. Passive R, L and C values must
+  be finite and non-negative. Check `report.success` before using an AC
   sweep point. Failed solves have zero placeholders.
 - Each transient run starts at the supplied capacitor voltages and inductor
-  currents. These constraints must give a unique initial solution. The solver
+  currents. These constraints must give a unique initial solution. When a
+  capacitor initial-condition stamp is omitted, t=0 capacitor and source
+  currents are recovered from the consistent voltage derivatives. The solver
   uses fixed steps through the last sample at or before the duration.
   BDF2 starts with backward Euler. Trapezoidal does the same when a
-  capacitor initial current cannot be recovered from a redundant constraint.
+  capacitor initial current still cannot be recovered.
 - SPICE input accepts linear R, L, C, V and I cards, optional `.end`, and
   AC phases in degrees. Omit title lines and simulator directives. AC stamping
-  uses only the AC part of each source.
+  uses only the AC part of each source. Negative R, L or C values are rejected.
 - Touchstone input accepts one full S matrix per line in RI, MA or DB format
   with a common real reference impedance. Frequency lookup uses the nearest
   sample. The parser does not support continuation lines or Touchstone 2 blocks.
+  A wrapped Touchstone file is rejected rather than assembled into a matrix.
+- Boundary-element matrices use centroid collocation and a regularized
+  self-term. Far-field Laplace potentials follow `1/(4 π r)`.
 
 ## Features
 

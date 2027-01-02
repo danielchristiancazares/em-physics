@@ -134,6 +134,12 @@ pub enum NPortError {
     /// Raised when reference impedances are invalid.
     #[error(transparent)]
     ReferenceImpedance(#[from] ReferenceImpedanceError),
+    /// Raised when a port terminal refers to a node outside the MNA system.
+    #[error("port node {node} is outside the allocated MNA nodes")]
+    InvalidPortNode {
+        /// Out-of-range node index.
+        node: usize,
+    },
 }
 
 /// Result of passivity validation at a single frequency point.
@@ -600,6 +606,19 @@ impl NPortNetwork {
                 found: ports.len(),
             });
         }
+        let node_count = mna.dimensions().0;
+        for &(positive, negative) in ports {
+            if let Some(node) = positive
+                && node >= node_count
+            {
+                return Err(NPortError::InvalidPortNode { node });
+            }
+            if let Some(node) = negative
+                && node >= node_count
+            {
+                return Err(NPortError::InvalidPortNode { node });
+            }
+        }
         let freq_hz = ctx.omega / (2.0 * std::f64::consts::PI);
         let s = self.s_at(freq_hz)?;
         let y = self.s_to_y(s)?;
@@ -862,6 +881,26 @@ mod tests {
         for bad in ["# Hz Z RI\n1 0 0", "1 NaN 0", "1", "1 0 0\n2 0"] {
             assert!(read_touchstone(bad).is_err());
         }
+        let wrapped =
+            "# GHZ S RI R 50\n1 0.1 0 0.2 0 0.3 0\n0.4 0 0.5 0 0.6 0\n0.7 0 0.8 0 0.9 0\n";
+        assert!(read_touchstone(wrapped).is_err());
+    }
+
+    #[test]
+    fn stamp_rejects_out_of_range_port_nodes() {
+        let net = read_touchstone("# Hz S RI R 50\n1 0 0").unwrap();
+        let mut mna = MnaBuilder::new(1);
+        mna.stamp_resistor(Some(0), None, 50.0);
+        let err = net
+            .stamp_into_mna(
+                AcContext {
+                    omega: 2.0 * std::f64::consts::PI,
+                },
+                &[(Some(3), None)],
+                &mut mna,
+            )
+            .unwrap_err();
+        assert!(matches!(err, NPortError::InvalidPortNode { node: 3 }));
     }
 
     /// Test Touchstone parsing with passivity check.

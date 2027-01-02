@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Transient starts accept redundant capacitor constraints such as parallel capacitors, consistent capacitor loops, and mixed independent branches.
 - Trapezoidal integration takes a backward Euler first step so a capacitor held by a voltage source does not ring.
 - A zero electric-field direction stays finite instead of normalizing to NaN.
+- AC inductor stamps treat `L=0` as a finite short instead of a nonfinite admittance.
+- Stamp helpers reject negative or nonfinite R/L/C values and out-of-range nodes without panicking; a later solve returns `None`.
+- Transient t=0 source and capacitor currents are recovered from the consistent initial derivatives when a capacitor IC stamp is omitted.
+- N-port stamps reject port nodes outside the allocated MNA system.
 - Dense and sparse LU now treat singularity with a relative pivot test, so small but nonsingular admittances still solve and floating node pairs are rejected.
 - Iterative solvers no longer break down on MNA systems with voltage sources.
 - Transient starts accept a capacitor whose initial voltage already matches a parallel voltage source, and later steps reject singular or residual-inconsistent factorizations.

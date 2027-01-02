@@ -348,6 +348,13 @@ impl MnaTransientEngine {
                         capacitor.v_prev,
                     )
                 }) {
+                    if !currents_complete
+                        && !capacitors.is_empty()
+                        && let Some((recovered_currents, recovered_caps)) =
+                            self.recover_initial_currents(&voltages, capacitors, inductors)
+                    {
+                        return Ok((voltages, recovered_currents, recovered_caps, true));
+                    }
                     return Ok((voltages, currents, cap_currents, currents_complete));
                 }
                 return Err(incompatible());
@@ -359,6 +366,77 @@ impl MnaTransientEngine {
             }
             return Err(incompatible());
         }
+    }
+
+    fn source_derivative(source: &VoltageSourceElem, time: Scalar) -> Scalar {
+        // 1 ps keeps the central difference accurate through microwave rates
+        // while remaining well above f64 cancellation for ordinary source levels.
+        const EPS: Scalar = 1.0e-12;
+        let plus = (source.value_fn)(time + EPS);
+        let minus = (source.value_fn)(time - EPS);
+        (plus - minus) / (2.0 * EPS)
+    }
+
+    fn recover_initial_currents(
+        &self,
+        voltages: &DVector<Complex<Scalar>>,
+        capacitors: &[CapacitorElem],
+        inductors: &[InductorElem],
+    ) -> Option<(DVector<Complex<Scalar>>, Vec<Scalar>)> {
+        let potential =
+            |node: Node, values: &DVector<Complex<Scalar>>| node.map_or(0.0, |i| values[i].re);
+        let mut deriv = MnaBuilder::new(self.node_count);
+        for resistor in &self.resistors {
+            if resistor.resistance == 0.0 {
+                deriv.stamp_resistor(resistor.a, resistor.b, 0.0);
+            } else if resistor.resistance.is_finite() && resistor.resistance > 0.0 {
+                let voltage = potential(resistor.a, voltages) - potential(resistor.b, voltages);
+                let current = voltage / resistor.resistance;
+                deriv.stamp_current_source(resistor.a, resistor.b, (-current).into());
+            } else {
+                return None;
+            }
+        }
+        for inductor in inductors {
+            deriv.stamp_current_source(inductor.a, inductor.b, (-inductor.i_prev).into());
+        }
+        for source in &self.current_sources {
+            deriv.stamp_current_source(source.pos, source.neg, (source.value_fn)(0.0).into());
+        }
+        for capacitor in capacitors {
+            deriv.stamp_resistor(capacitor.a, capacitor.b, capacitor.capacitance.recip());
+        }
+        for source in &self.voltage_sources {
+            let slope = Self::source_derivative(source, 0.0);
+            if !slope.is_finite() {
+                return None;
+            }
+            deriv.stamp_voltage_source(source.pos, source.neg, slope.into());
+        }
+        let derivative_solution = deriv.solve()?;
+        let (voltage_derivatives, _) = deriv.split_solution(derivative_solution);
+        let cap_currents: Vec<Scalar> = capacitors
+            .iter()
+            .map(|capacitor| {
+                let dv = potential(capacitor.a, &voltage_derivatives)
+                    - potential(capacitor.b, &voltage_derivatives);
+                capacitor.capacitance * dv
+            })
+            .collect();
+        if cap_currents.iter().any(|current| !current.is_finite()) {
+            return None;
+        }
+
+        let mut algebraic = self.system_at(0.0);
+        for inductor in inductors {
+            algebraic.stamp_current_source(inductor.a, inductor.b, (-inductor.i_prev).into());
+        }
+        for (capacitor, current) in capacitors.iter().zip(&cap_currents) {
+            algebraic.stamp_current_source(capacitor.a, capacitor.b, (-*current).into());
+        }
+        let solution = algebraic.solve()?;
+        let (_, currents) = algebraic.split_solution(solution);
+        Some((currents, cap_currents))
     }
 }
 
@@ -433,7 +511,12 @@ impl SimulationEngine for MnaTransientEngine {
         let time_step = config
             .time_step
             .ok_or(SimulationError::MissingParameter("time_step"))?;
+        let node_ok = |node: Node| node.is_none_or(|index| index < self.node_count);
         if time_step.is_zero()
+            || self
+                .resistors
+                .iter()
+                .any(|r| !r.resistance.is_finite() || r.resistance < 0.0)
             || self
                 .capacitors
                 .iter()
@@ -442,9 +525,29 @@ impl SimulationEngine for MnaTransientEngine {
                 .inductors
                 .iter()
                 .any(|l| !l.inductance.is_finite() || l.inductance <= 0.0)
+            || self
+                .resistors
+                .iter()
+                .any(|r| !node_ok(r.a) || !node_ok(r.b))
+            || self
+                .capacitors
+                .iter()
+                .any(|c| !node_ok(c.a) || !node_ok(c.b))
+            || self
+                .inductors
+                .iter()
+                .any(|l| !node_ok(l.a) || !node_ok(l.b))
+            || self
+                .current_sources
+                .iter()
+                .any(|s| !node_ok(s.pos) || !node_ok(s.neg))
+            || self
+                .voltage_sources
+                .iter()
+                .any(|s| !node_ok(s.pos) || !node_ok(s.neg))
         {
             return Err(SimulationError::InvalidConfig(
-                "time step, capacitances and inductances must be finite and positive".into(),
+                "time step, passive values and node indices must be finite and in range".into(),
             ));
         }
         let dt = time_step.as_secs_f64();
@@ -708,9 +811,24 @@ mod tests {
             SimulationConfig::time("ramp", Duration::from_micros(50), Duration::from_micros(10));
         engine.run(&config).expect("ramp source");
         let waveform = engine.waveform();
-        for current in waveform.source_currents.iter().skip(1) {
+        for current in &waveform.source_currents {
             approx::assert_relative_eq!(current[0], -1e-3, epsilon = 1e-9);
         }
+    }
+
+    #[test]
+    fn sine_source_reports_capacitor_current_at_t0() {
+        let mut engine = MnaTransientEngine::new(1, TimeIntegrator::Bdf1);
+        engine.add_voltage_source(Some(0), None, |t| {
+            (2.0 * std::f64::consts::PI * 1.0e3 * t).sin()
+        });
+        engine.add_capacitor(Some(0), None, 1e-6, 0.0);
+        let config =
+            SimulationConfig::time("sine", Duration::from_micros(20), Duration::from_micros(10));
+        engine.run(&config).expect("sine source");
+        let waveform = engine.waveform();
+        let expected = -1e-6 * 2.0 * std::f64::consts::PI * 1.0e3;
+        approx::assert_relative_eq!(waveform.source_currents[0][0], expected, epsilon = 1e-8);
     }
 
     #[test]
