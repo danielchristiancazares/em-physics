@@ -173,10 +173,12 @@ impl MaterialResponseProvider for DrudeModel {
             };
         }
         let epsilon = self.epsilon_rel(omega) * Complex::new(VACUUM_PERMITTIVITY, 0.0);
+        // e^{+jωt}: ε = ε' - jσ/ω, so the conduction reported beside ε is σ = -ω Im(ε).
+        let sigma = -omega * epsilon.im;
         MaterialResponse {
             epsilon,
             mu: Complex::new(VACUUM_PERMEABILITY, 0.0),
-            sigma: 0.0,
+            sigma,
         }
     }
 }
@@ -233,5 +235,27 @@ mod tests {
         assert_relative_eq!(near.conductivity, expected, max_relative = 1.0e-3);
         let response = model.response(1.0e14);
         assert!(response.epsilon.im < 0.0);
+    }
+
+    #[test]
+    fn drude_ac_response_sigma_matches_conductivity() {
+        let model = DrudeModel {
+            plasma_frequency: 1.0e16,
+            collision_frequency: 1.0e14,
+            epsilon_infinity: 1.0,
+        };
+        let omega = 1.0e12;
+        let props = model.properties(omega);
+        let response = model.response(omega);
+        // Independent e^{+jωt} extraction: σ = -ω Im(ε). At 1e12 rad/s this is 8.853302488551145e6 S/m.
+        let expected = -omega * response.epsilon.im;
+        assert!(response.sigma > 0.0);
+        assert_relative_eq!(response.sigma, expected, max_relative = 1.0e-12);
+        assert_relative_eq!(response.sigma, props.conductivity, max_relative = 1.0e-12);
+        assert_relative_eq!(
+            response.sigma,
+            8.853_302_488_551_145e6,
+            max_relative = 1.0e-12
+        );
     }
 }
